@@ -115,7 +115,10 @@ pub struct HandlerInput<'a> {
 /// adapters can reproduce today's wire output / `CheckCommandResponse`
 /// byte-for-byte with no protocol branching in the handler.
 pub struct HandlerOutcome {
-    /// Terminal decision after all post-processing.
+    /// The raw evaluation decision (Allow / Deny / Indeterminate). A deny that
+    /// policy/confidence downgrades keeps `decision = Deny` with
+    /// `effective_mode = Warn/Log`; consumers combine the two (see
+    /// `mcp_decision_contract`) rather than reading `decision` alone.
     pub decision: EvaluationDecision,
     /// Effective mode after policy resolution + confidence (deny path only).
     pub effective_mode: Option<DecisionMode>,
@@ -516,11 +519,12 @@ pub fn handle_evaluation_request(
             }
         }
         DecisionMode::Warn => {
-            outcome.decision = EvaluationDecision::Allow;
+            // `decision` stays the raw `Deny` (a pattern matched); `effective_mode`
+            // = Warn conveys that policy/confidence downgraded it to allow-with-
+            // warning. Adapters dispatch on the render method, not on `decision`.
             adapter.render_warn(&outcome);
         }
         DecisionMode::Log => {
-            outcome.decision = EvaluationDecision::Allow;
             if let Some(log_file) = &config.general.log_file {
                 let _ = hook::log_blocked_command(log_file, command, &info.reason, pack);
             }
@@ -575,6 +579,7 @@ fn finish_allow(
     outcome
         .allowlist_override
         .clone_from(&result.allowlist_override);
+    outcome.effective_mode = result.effective_mode;
     outcome.skipped_due_to_budget = result.skipped_due_to_budget;
     outcome.history_outcome = Some(history_outcome);
     adapter.render_allow(&outcome);
