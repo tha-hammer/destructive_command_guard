@@ -106,6 +106,10 @@ pub struct HandlerInput<'a> {
     /// Pending-exception store; `Some` => the handler issues allow-once codes on
     /// deny.
     pub pending_store: Option<&'a PendingExceptionStore>,
+    /// History-backed graduation counter; `Some` => the deny path may escalate
+    /// Warning → SoftBlock → HardBlock from cross-session block counts (hook-only
+    /// in Phase 1; batch/mcp supply `None`).
+    pub graduation_counter: Option<&'a crate::history::GraduationCounter>,
 }
 
 /// Result of a shared evaluation.
@@ -272,6 +276,21 @@ pub fn build_history_entry(
         allowlist_layer: allowlist_layer.map(str::to_string),
         ..Default::default()
     }
+}
+
+/// Compose the escalated deny reason for a history-backed graduated block.
+///
+/// Keeps the original pattern reason and appends the graduation label plus its
+/// machine token (`soft_block` / `hard_block`, via
+/// [`GraduatedResponse::decision_mode`]). The token is the pinned wire signal the
+/// Behavior-5 closure test asserts on.
+fn escalated_deny_reason(base_reason: &str, graduated: &GraduatedResponse) -> String {
+    format!(
+        "{base_reason}\n\nRepeated-attempt escalation: {} — dcg is now enforcing a {}. \
+         This command has been blocked repeatedly across sessions.",
+        graduated.label(),
+        graduated.decision_mode(),
+    )
 }
 
 /// Format the operator-facing reason for a deadline/indeterminate exit.
@@ -448,6 +467,33 @@ pub fn handle_evaluation_request(
         }
     }
 
+    // Behavior 5: history-backed graduated escalation (hook-only in Phase 1).
+    // Query-before-write (Decision #4): count PRIOR denies BEFORE this attempt's
+    // history row is written, so the Nth attempt sees N-1 priors. Fail-open: a
+    // `None` count from the budgeted counter leaves the plain deny unchanged.
+    // Reuses the live `determine_graduated_response_with_history`, NOT the dead
+    // `apply_graduation_with_history_db`.
+    let mut graduated_response: Option<GraduatedResponse> = None;
+    let mut wire_reason: Option<String> = None;
+    if matches!(mode, DecisionMode::Deny) && config.response.is_enabled() {
+        if let Some(counter) = input.graduation_counter {
+            let window = config.response.history_window_duration();
+            let severity = info.severity.unwrap_or(crate::packs::Severity::High);
+            let history_count = counter.count(command, window, input.deadline);
+            if let Some(response) = crate::evaluator::determine_graduated_response_with_history(
+                1, // hook session_count is always 1 (fresh process per invocation)
+                history_count,
+                severity,
+                &config.response,
+            ) {
+                if response.blocks() {
+                    wire_reason = Some(escalated_deny_reason(&info.reason, &response));
+                    graduated_response = Some(response);
+                }
+            }
+        }
+    }
+
     // History write for the matched decision (deny/warn/log), before render.
     let history_outcome = match mode {
         DecisionMode::Deny => HistoryOutcome::Deny,
@@ -482,6 +528,11 @@ pub fn handle_evaluation_request(
     outcome.branch_context = branch_context;
     outcome.history_outcome = Some(history_outcome);
     outcome.pattern_info = Some(info.clone());
+    outcome.graduated_response = graduated_response;
+    // On escalation the wire deny reason carries the graduation label so the
+    // agent (and the closure test) see SoftBlock/HardBlock; plain denies keep
+    // the pattern reason.
+    outcome.wire_reason = wire_reason;
 
     match mode {
         DecisionMode::Deny => {

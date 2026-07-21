@@ -1021,16 +1021,17 @@ impl BypassMethod {
 ///   `session_soft_block` repetitions, which only occur in long-lived callers
 ///   (`dcg test`, MCP server, repeated CLI evaluations within one process).
 /// - `Standard` / `Lenient`: the `Warning`/`SoftBlock` thresholds escalate
-///   only inside a single process. Cross-invocation escalation is governed
-///   by `history_soft_block` / `history_hard_block` / `history_window` in
-///   [`crate::config::ResponseConfig`], but those fields are not yet
-///   consulted here — wiring them in requires querying the history DB
-///   from the hook hot path and is tracked as future work.
+///   only inside a single process for the *session* count. Cross-invocation
+///   escalation is governed by `history_soft_block` / `history_hard_block` /
+///   `history_window` in [`crate::config::ResponseConfig`] and is now wired
+///   into the hook deny path: `src/handler.rs` queries the history DB through
+///   the budgeted [`crate::history::GraduationCounter`] and passes the
+///   cross-session count as `history_count` to
+///   [`determine_graduated_response_with_history`].
 ///
-/// Until history-backed escalation lands, treat `Standard`/`Lenient` as
-/// CLI-/MCP-oriented modes; for shell-hook integrations choose `Paranoid`,
-/// `WarningOnly`, or `Strict` depending on how strict a single occurrence
-/// should be.
+/// For `Standard`/`Lenient` shell-hook integrations, escalation is therefore
+/// driven by the cross-session `history_count`, not the always-1
+/// `session_count`.
 #[must_use]
 pub fn determine_graduated_response(
     session_count: u32,

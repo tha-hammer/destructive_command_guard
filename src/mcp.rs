@@ -314,6 +314,7 @@ impl DcgMcpServer {
             config: &self.config,
             history_sink: None,
             pending_store: None,
+            graduation_counter: None,
         };
 
         let mut adapter = McpOutputAdapter::default();

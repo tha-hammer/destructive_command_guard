@@ -114,6 +114,7 @@ impl Fixture {
             config: &self.config,
             history_sink: Some(sink),
             pending_store: Some(store),
+            graduation_counter: None,
         }
     }
 }

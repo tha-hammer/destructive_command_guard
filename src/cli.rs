@@ -2815,7 +2815,8 @@ fn evaluate_batch_line(
         deadline: Some(&deadline),
         config,
         history_sink,
-        pending_store: None, // batch: no allow-once issuance (Decision #2)
+        pending_store: None,      // batch: no allow-once issuance (Decision #2)
+        graduation_counter: None, // batch: no graduation (hook-only, Phase 1)
     };
 
     let mut adapter = BatchOutputAdapter::default();

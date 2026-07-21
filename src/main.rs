@@ -657,6 +657,16 @@ fn main() {
     let pending_store =
         PendingExceptionStore::new(PendingExceptionStore::default_path(cwd_path.as_deref()));
 
+    // History-backed graduation counter (Behavior 5). Only built when graduation
+    // is enabled; opens its own fail-open read connection to the same history DB.
+    // One counter per hook process, so its cache never crosses invocations.
+    let graduation_counter = config.response.is_enabled().then(|| {
+        destructive_command_guard::history::GraduationCounter::open(
+            history_db_path(&config.history),
+            true,
+        )
+    });
+
     // Delegate the evaluation sequence (deadline-check -> evaluate -> budget-skip
     // -> history writes -> policy/confidence -> rebase-recovery -> allow-once
     // issuance -> render) to the shared handler. The hook shell is now a thin
@@ -680,6 +690,7 @@ fn main() {
             .as_ref()
             .map(|writer| writer as &dyn handler::HistorySink),
         pending_store: Some(&pending_store),
+        graduation_counter: graduation_counter.as_ref(),
     };
 
     let mut adapter = handler::HookOutputAdapter::new(hook_protocol);
