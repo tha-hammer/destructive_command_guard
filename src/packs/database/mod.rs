@@ -13,6 +13,8 @@ pub mod mongodb;
 pub mod mysql;
 pub mod postgresql;
 pub mod redis;
+#[cfg(test)]
+pub(crate) mod redis_analyzer;
 pub mod snowflake;
 pub mod sqlite;
 pub mod supabase;

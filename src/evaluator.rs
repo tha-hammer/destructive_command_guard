@@ -7911,6 +7911,16 @@ fn analyze_redis_cli_args(args: &[String]) -> RedisCliAnalysis<'_> {
     analysis
 }
 
+#[cfg(test)]
+pub(crate) fn characterize_redis_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool) {
+    let analysis = analyze_redis_cli_args(args);
+    (
+        analysis.code_values,
+        analysis.file_values,
+        analysis.reads_stdin_as_code,
+    )
+}
+
 #[derive(Debug, Default)]
 struct PsqlCliAnalysis<'a> {
     code_values: Vec<&'a str>,
