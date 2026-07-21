@@ -697,6 +697,213 @@ impl Pack {
         // Check destructive patterns (blacklist)
         self.matches_destructive(cmd)
     }
+
+    /// Scan this pack's destructive patterns against `pattern_command`, folding in
+    /// the allowlist consultation, and return a rich outcome for the Detection
+    /// Engine to map onto an `EvaluationResult`.
+    ///
+    /// This is the single owned pack-matching entrypoint that consolidates the
+    /// inline `pattern.regex` scan + allowlist `match_rule_at_path` consultation the
+    /// evaluator used to perform directly (Issue #2). Offsets, previews, git-semantic
+    /// reconstruction, the pass-wide allowlist accumulator, and `EvaluationResult`
+    /// construction deliberately stay on the caller side — only the raw match, the
+    /// verdict, and a **slice-relative** span cross the seam, so `Pack` never gains a
+    /// dependency on evaluator types.
+    ///
+    /// Order-faithful and deny-wins: returns [`PackCheckOutcome::Deny`] at the first
+    /// non-de-duped, unallowlisted match (an unnamed match counts as unallowlisted and
+    /// is never looked up), [`PackCheckOutcome::Allowlisted`] with the first recorded
+    /// allowlisted hit when every match was allowlisted, [`PackCheckOutcome::NoMatch`]
+    /// when nothing matched (or all were filtered / de-duped), and
+    /// [`PackCheckOutcome::Indeterminate`] when the deadline is exhausted mid-scan.
+    ///
+    /// The allowlist lifetime `'a` is named explicitly: the returned `AllowlistHit<'a>`
+    /// borrows the caller's captured allowlists independently of `&self`, so it cannot
+    /// be elided.
+    pub(crate) fn check_with_allowlist<'p, 'a>(
+        &'p self,
+        pattern_command: &str,
+        pattern_filter: Option<fn(Option<&str>) -> bool>,
+        span_mode: SpanMode,
+        ignored_ranges: &[(usize, usize)],
+        branch_gate: Option<BranchGate>,
+        deadline: Option<&crate::perf::Deadline>,
+        allowlist_lookup: impl Fn(&str) -> Option<crate::allowlist::AllowlistHit<'a>>,
+    ) -> PackCheckOutcome<'p> {
+        let mut first_allowlisted: Option<(
+            PackDestructiveHit<'p>,
+            crate::allowlist::AllowlistLayer,
+            String,
+        )> = None;
+
+        for pattern in &self.destructive_patterns {
+            if pattern_filter.is_some_and(|include| !include(pattern.name)) {
+                continue;
+            }
+            if pattern_scan_deadline_tripped(deadline) {
+                return PackCheckOutcome::Indeterminate;
+            }
+
+            // Git branch-force-delete gating, precomputed by the caller so this
+            // method stays free of dialect knowledge.
+            let semantic_branch_match = match branch_gate {
+                Some(BranchGate::Semantic(decision)) => {
+                    let is_destructive =
+                        decision == crate::packs::core::git::BranchCommandDecision::Destructive;
+                    let semantic_branch_match =
+                        is_destructive && pattern.name == Some("branch-force-delete");
+                    // Under a destructive branch decision the semantic parser already
+                    // evaluated every segment; every non-`branch-force-delete` pattern
+                    // is skipped to avoid recreating cross-boundary false positives.
+                    if is_destructive && !semantic_branch_match {
+                        continue;
+                    }
+                    semantic_branch_match
+                }
+                Some(BranchGate::BlanketSkipBranchForceDelete) => {
+                    if pattern.name == Some("branch-force-delete") {
+                        continue;
+                    }
+                    false
+                }
+                None => false,
+            };
+
+            // Parser-only matches (a semantic branch decision, or a git syntax view
+            // with no source map) deliberately carry no source span: a broad regex
+            // span can point at unrelated option data, which is worse than no span.
+            let span_in_slice = if semantic_branch_match
+                || matches!(span_mode, SpanMode::NoSpanIsMatch)
+            {
+                None
+            } else {
+                pattern.regex.find(pattern_command)
+            };
+
+            if deadline_is_exceeded(deadline) {
+                return PackCheckOutcome::Indeterminate;
+            }
+
+            let spanless_regex_match = matches!(span_mode, SpanMode::NoSpanIsMatch)
+                && pattern.regex.is_match(pattern_command);
+            if !semantic_branch_match && !spanless_regex_match && span_in_slice.is_none() {
+                continue;
+            }
+
+            // Segment de-dup: a matched span wholly inside an already-covered segment
+            // is skipped mid-scan — the scan CONTINUES; it is never a deny on that
+            // pattern. Only spanned (`find`) matches can be de-duped.
+            if span_in_slice.is_some_and(|span| span_inside_any_range(span, ignored_ranges)) {
+                continue;
+            }
+
+            let hit = PackDestructiveHit {
+                pattern,
+                span_in_slice,
+            };
+
+            // Allowlist consultation applies only to named patterns (stable identity).
+            // An unnamed match is never looked up: it denies immediately.
+            if let Some(pattern_name) = pattern.name {
+                if let Some(allow_hit) = allowlist_lookup(pattern_name) {
+                    if first_allowlisted.is_none() {
+                        first_allowlisted =
+                            Some((hit, allow_hit.layer, allow_hit.entry.reason.clone()));
+                    }
+                    // Bypass only this rule; keep scanning for a later deny.
+                    continue;
+                }
+            }
+
+            return PackCheckOutcome::Deny(hit);
+        }
+
+        match first_allowlisted {
+            Some((hit, layer, reason)) => PackCheckOutcome::Allowlisted { hit, layer, reason },
+            None => PackCheckOutcome::NoMatch,
+        }
+    }
+}
+
+/// True when the per-pattern deadline poll trips at the top of a scan iteration
+/// (mirrors the evaluator's `deadline_exceeded || remaining_below(PATTERN_MATCH)`).
+#[inline]
+fn pattern_scan_deadline_tripped(deadline: Option<&crate::perf::Deadline>) -> bool {
+    deadline
+        .is_some_and(|d| d.is_exceeded() || !d.has_budget_for(&crate::perf::PATTERN_MATCH))
+}
+
+/// True when the deadline is already exceeded (mirrors `deadline_exceeded`).
+#[inline]
+fn deadline_is_exceeded(deadline: Option<&crate::perf::Deadline>) -> bool {
+    deadline.is_some_and(crate::perf::Deadline::is_exceeded)
+}
+
+/// Slice-relative `span_is_inside_any_segment`: a span wholly contained by any range.
+#[inline]
+fn span_inside_any_range((start, end): (usize, usize), ranges: &[(usize, usize)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(range_start, range_end)| start >= range_start && end <= range_end)
+}
+
+/// A destructive pattern that matched inside [`Pack::check_with_allowlist`].
+///
+/// Carries the matched pattern (reason / name / severity / explanation / suggestions)
+/// and a **slice-relative** span. The caller owns offset math and preview extraction.
+#[derive(Debug)]
+pub(crate) struct PackDestructiveHit<'p> {
+    /// The matched pattern. `pattern.name` selects `denied_by_pack*` (None) vs
+    /// `denied_by_pack_pattern*` (Some) on the caller side.
+    pub pattern: &'p DestructivePattern,
+    /// Slice-relative span from `pattern.regex.find`, or `None` under
+    /// [`SpanMode::NoSpanIsMatch`] or when the branch gate suppresses the span.
+    pub span_in_slice: Option<(usize, usize)>,
+}
+
+/// How [`Pack::check_with_allowlist`] matches and whether it emits a span.
+///
+/// Replaces an overloaded `source_map_decoded: bool` that conflated "use `is_match`"
+/// with "no span".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpanMode {
+    /// `pattern.regex.find` on the slice; emit a slice-relative span (unless the
+    /// branch gate suppresses it).
+    Find,
+    /// `pattern.regex.is_match` on the slice; emit no span.
+    NoSpanIsMatch,
+}
+
+/// Caller-precomputed git branch-force-delete gating so `Pack` stays free of dialect
+/// knowledge. `BranchCommandDecision` is a packs-domain type, so carrying it here does
+/// not invert the evaluator -> packs dependency.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BranchGate {
+    /// Per-pattern semantic gate: under a `Destructive` branch decision every pattern
+    /// except `branch-force-delete` is skipped; `branch-force-delete` matches with its
+    /// span suppressed.
+    Semantic(crate::packs::core::git::BranchCommandDecision),
+    /// Blanket skip of `branch-force-delete` on compound `core.git` commands (no
+    /// semantic parser — used by the near-duplicate loop).
+    BlanketSkipBranchForceDelete,
+}
+
+/// Outcome of [`Pack::check_with_allowlist`]. The caller maps it onto an
+/// `EvaluationResult`; `Pack` never references evaluator types.
+#[derive(Debug)]
+pub(crate) enum PackCheckOutcome<'p> {
+    /// First non-de-duped, unallowlisted destructive pattern that matched -> deny.
+    Deny(PackDestructiveHit<'p>),
+    /// No deny, but at least one matched named pattern was allowlisted (first recorded).
+    Allowlisted {
+        hit: PackDestructiveHit<'p>,
+        layer: crate::allowlist::AllowlistLayer,
+        reason: String,
+    },
+    /// Nothing matched (or all filtered / de-duped out).
+    NoMatch,
+    /// Deadline exhausted mid-scan.
+    Indeterminate,
 }
 
 /// Information about a matched destructive pattern.
@@ -4917,5 +5124,430 @@ mod tests {
             pack.matches_safe_with_deadline(cmd, None),
             "No deadline should behave identically to matches_safe"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_with_allowlist_tests {
+    //! Isolated unit tests for [`Pack::check_with_allowlist`] (Issue #2 Behavior 1).
+    //! The port is exercised directly, before it is wired into the evaluator.
+
+    use super::{BranchGate, DestructivePattern, Pack, PackCheckOutcome, SpanMode};
+    use crate::allowlist::{AllowEntry, AllowSelector, AllowlistHit, AllowlistLayer, RuleId};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    fn test_pack(patterns: Vec<DestructivePattern>) -> Pack {
+        Pack {
+            id: "test.port".to_string(),
+            name: "test",
+            description: "test",
+            keywords: &[],
+            safe_patterns: Vec::new(),
+            destructive_patterns: patterns,
+            keyword_matcher: None,
+            safe_regex_set: None,
+            safe_regex_set_is_complete: false,
+        }
+    }
+
+    fn allow_entry(reason: &str) -> AllowEntry {
+        AllowEntry {
+            selector: AllowSelector::Rule(RuleId {
+                pack_id: "test.port".to_string(),
+                pattern_name: "*".to_string(),
+            }),
+            reason: reason.to_string(),
+            added_by: None,
+            added_at: None,
+            expires_at: None,
+            ttl: None,
+            session: None,
+            session_id: None,
+            context: None,
+            conditions: HashMap::new(),
+            environments: Vec::new(),
+            paths: None,
+            risk_acknowledged: false,
+        }
+    }
+
+    /// A lookup that never allowlists anything.
+    fn deny_all_lookup(_name: &str) -> Option<AllowlistHit<'static>> {
+        None
+    }
+
+    #[test]
+    fn deny_returns_first_unallowlisted_match_with_slice_span() {
+        let pack = test_pack(vec![
+            destructive_pattern!("alpha", r"alpha", "alpha reason"),
+            destructive_pattern!("beta", r"beta", "beta reason"),
+        ]);
+        let outcome = pack.check_with_allowlist(
+            "alpha beta",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            deny_all_lookup,
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => {
+                assert_eq!(hit.pattern.name, Some("alpha"));
+                assert_eq!(hit.span_in_slice, Some((0, 5)));
+            }
+            other => panic!("expected Deny(alpha), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_match_when_nothing_matches() {
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let outcome =
+            pack.check_with_allowlist("zzz", None, SpanMode::Find, &[], None, None, deny_all_lookup);
+        assert!(matches!(outcome, PackCheckOutcome::NoMatch));
+    }
+
+    #[test]
+    fn allowlisted_when_every_named_match_is_allowlisted() {
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let entry = allow_entry("seeded reason");
+        let outcome = pack.check_with_allowlist(
+            "alpha",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            |_name| {
+                Some(AllowlistHit {
+                    layer: AllowlistLayer::User,
+                    entry: &entry,
+                })
+            },
+        );
+        match outcome {
+            PackCheckOutcome::Allowlisted { hit, layer, reason } => {
+                assert_eq!(hit.pattern.name, Some("alpha"));
+                assert_eq!(layer, AllowlistLayer::User);
+                assert_eq!(reason, "seeded reason");
+            }
+            other => panic!("expected Allowlisted(alpha), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deny_wins_when_a_later_pattern_is_unallowlisted() {
+        let pack = test_pack(vec![
+            destructive_pattern!("alpha", r"alpha", "r"),
+            destructive_pattern!("beta", r"beta", "r"),
+        ]);
+        let entry = allow_entry("alpha allowed");
+        // Only "alpha" is allowlisted; the port must keep scanning and deny on "beta".
+        let outcome = pack.check_with_allowlist(
+            "alpha beta",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            |name| {
+                (name == "alpha").then_some(AllowlistHit {
+                    layer: AllowlistLayer::Project,
+                    entry: &entry,
+                })
+            },
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => assert_eq!(hit.pattern.name, Some("beta")),
+            other => panic!("expected Deny(beta), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nospan_ismatch_mode_matches_without_a_span() {
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let outcome = pack.check_with_allowlist(
+            "alpha",
+            None,
+            SpanMode::NoSpanIsMatch,
+            &[],
+            None,
+            None,
+            deny_all_lookup,
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => assert_eq!(hit.span_in_slice, None),
+            other => panic!("expected spanless Deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignored_range_skips_covered_match_and_scan_continues() {
+        let pack = test_pack(vec![
+            destructive_pattern!("alpha", r"alpha", "r"),
+            destructive_pattern!("beta", r"beta", "r"),
+        ]);
+        // "alpha" span (0,5) is covered -> skipped; "beta" at (6,10) still denies.
+        let outcome = pack.check_with_allowlist(
+            "alpha beta",
+            None,
+            SpanMode::Find,
+            &[(0, 5)],
+            None,
+            None,
+            deny_all_lookup,
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => assert_eq!(hit.pattern.name, Some("beta")),
+            other => panic!("expected Deny(beta), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignored_range_covering_the_only_match_yields_no_match() {
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let outcome = pack.check_with_allowlist(
+            "alpha",
+            None,
+            SpanMode::Find,
+            &[(0, 5)],
+            None,
+            None,
+            deny_all_lookup,
+        );
+        assert!(matches!(outcome, PackCheckOutcome::NoMatch));
+    }
+
+    #[test]
+    fn unnamed_match_denies_without_consulting_the_allowlist() {
+        let pack = test_pack(vec![destructive_pattern!(r"gamma", "r")]); // unnamed
+        let calls = Cell::new(0u32);
+        let outcome = pack.check_with_allowlist(
+            "gamma",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            |_name| {
+                calls.set(calls.get() + 1);
+                None::<AllowlistHit<'static>>
+            },
+        );
+        assert!(matches!(outcome, PackCheckOutcome::Deny(_)));
+        assert_eq!(calls.get(), 0, "unnamed pattern must not be looked up");
+    }
+
+    #[test]
+    fn branch_gate_semantic_matches_only_branch_force_delete_spanless() {
+        use crate::packs::core::git::BranchCommandDecision;
+        let pack = test_pack(vec![
+            destructive_pattern!("other", r"other", "r"),
+            destructive_pattern!("branch-force-delete", r"branch", "r"),
+        ]);
+        // Command matches neither regex; the semantic decision alone must deny.
+        let outcome = pack.check_with_allowlist(
+            "zzz",
+            None,
+            SpanMode::Find,
+            &[],
+            Some(BranchGate::Semantic(BranchCommandDecision::Destructive)),
+            None,
+            deny_all_lookup,
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => {
+                assert_eq!(hit.pattern.name, Some("branch-force-delete"));
+                assert_eq!(hit.span_in_slice, None);
+            }
+            other => panic!("expected Deny(branch-force-delete), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn branch_gate_blanket_skips_branch_force_delete() {
+        let pack = test_pack(vec![
+            destructive_pattern!("branch-force-delete", r"bfd", "r"),
+            destructive_pattern!("other", r"other", "r"),
+        ]);
+        // Both regexes match, but branch-force-delete is blanket-skipped -> Deny(other).
+        let outcome = pack.check_with_allowlist(
+            "bfd other",
+            None,
+            SpanMode::Find,
+            &[],
+            Some(BranchGate::BlanketSkipBranchForceDelete),
+            None,
+            deny_all_lookup,
+        );
+        match outcome {
+            PackCheckOutcome::Deny(hit) => assert_eq!(hit.pattern.name, Some("other")),
+            other => panic!("expected Deny(other), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exhausted_deadline_returns_indeterminate() {
+        use crate::perf::Deadline;
+        use std::time::Duration;
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let deadline = Deadline::new(Duration::ZERO);
+        let outcome = pack.check_with_allowlist(
+            "alpha",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            Some(&deadline),
+            deny_all_lookup,
+        );
+        assert!(matches!(outcome, PackCheckOutcome::Indeterminate));
+    }
+
+    #[test]
+    fn pattern_filter_excludes_patterns() {
+        let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
+        let outcome = pack.check_with_allowlist(
+            "alpha",
+            Some(|name| name != Some("alpha")),
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            deny_all_lookup,
+        );
+        assert!(matches!(outcome, PackCheckOutcome::NoMatch));
+    }
+
+    // -----------------------------------------------------------------------
+    // Property: the outcome is order-faithful against a reference re-implementation
+    // of "first non-de-duped unallowlisted match (unnamed counts as unallowlisted),
+    // else first allowlisted, else none".
+    // -----------------------------------------------------------------------
+
+    // Fixed pool of distinct, non-overlapping single-token patterns (one unnamed).
+    static POOL: &[(Option<&str>, &str)] = &[
+        (Some("n0"), "w0"),
+        (Some("n1"), "w1"),
+        (None, "w2"),
+        (Some("n3"), "w3"),
+        (Some("n4"), "w4"),
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RefOutcome {
+        Deny(usize),
+        Allowlisted(usize),
+        NoMatch,
+    }
+
+    fn pool_pack() -> Pack {
+        let patterns = POOL
+            .iter()
+            .map(|&(name, re)| DestructivePattern {
+                regex: crate::packs::regex_engine::LazyCompiledRegex::new(re),
+                reason: "r",
+                name,
+                severity: super::Severity::High,
+                explanation: None,
+                suggestions: &[],
+            })
+            .collect();
+        test_pack(patterns)
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn order_faithful_matches_reference(
+            present in proptest::collection::vec(any::<bool>(), POOL.len()),
+            allow in proptest::collection::vec(any::<bool>(), POOL.len()),
+            cover in proptest::collection::vec(any::<bool>(), POOL.len()),
+        ) {
+            // Build the command from present tokens; record each token's span.
+            let mut command = String::new();
+            let mut spans: Vec<Option<(usize, usize)>> = vec![None; POOL.len()];
+            for (i, &(_, tok)) in POOL.iter().enumerate() {
+                if present[i] {
+                    if !command.is_empty() {
+                        command.push(' ');
+                    }
+                    let start = command.len();
+                    command.push_str(tok);
+                    spans[i] = Some((start, start + tok.len()));
+                }
+            }
+
+            // Cover (de-dup) the spans of present+cover tokens.
+            let ignored: Vec<(usize, usize)> = (0..POOL.len())
+                .filter_map(|i| if present[i] && cover[i] { spans[i] } else { None })
+                .collect();
+
+            // Reference algorithm, order-faithful.
+            let mut expected_first_allowlisted: Option<usize> = None;
+            let mut expected: Option<RefOutcome> = None;
+            for i in 0..POOL.len() {
+                if !present[i] {
+                    continue; // regex won't match
+                }
+                if cover[i] {
+                    continue; // de-dup skip
+                }
+                match POOL[i].0 {
+                    Some(_) if allow[i] => {
+                        if expected_first_allowlisted.is_none() {
+                            expected_first_allowlisted = Some(i);
+                        }
+                    }
+                    _ => {
+                        expected = Some(RefOutcome::Deny(i));
+                        break;
+                    }
+                }
+            }
+            let expected = expected.unwrap_or_else(|| match expected_first_allowlisted {
+                Some(i) => RefOutcome::Allowlisted(i),
+                None => RefOutcome::NoMatch,
+            });
+
+            let pack = pool_pack();
+            let entry = allow_entry("proptest");
+            let lookup = |name: &str| -> Option<AllowlistHit> {
+                POOL.iter().enumerate().find_map(|(i, &(pname, _))| {
+                    if pname == Some(name) && allow[i] {
+                        Some(AllowlistHit {
+                            layer: AllowlistLayer::Project,
+                            entry: &entry,
+                        })
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            let outcome = pack.check_with_allowlist(
+                &command,
+                None,
+                SpanMode::Find,
+                &ignored,
+                None,
+                None,
+                lookup,
+            );
+
+            match (&outcome, &expected) {
+                (PackCheckOutcome::Deny(hit), RefOutcome::Deny(i)) => {
+                    prop_assert_eq!(hit.pattern.name, POOL[*i].0);
+                }
+                (PackCheckOutcome::Allowlisted { hit, .. }, RefOutcome::Allowlisted(i)) => {
+                    prop_assert_eq!(hit.pattern.name, POOL[*i].0);
+                }
+                (PackCheckOutcome::NoMatch, RefOutcome::NoMatch) => {}
+                (o, e) => prop_assert!(false, "mismatch: port={:?} ref={:?}", o, e),
+            }
+        }
     }
 }
