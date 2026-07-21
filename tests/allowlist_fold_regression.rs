@@ -314,3 +314,78 @@ fn indirect_payload_is_allowlisted_via_the_fold() {
     assert_eq!(over.matched.pack_id.as_deref(), Some("database.redis"));
     assert_eq!(over.matched.pattern_name.as_deref(), Some("flushall"));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1, Redis Behavior A3: analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redis_eval_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create Redis closure fixture directory");
+    let script = temp.path().join("danger.lua");
+    std::fs::write(&script, "return redis.call('FLUSHALL')\n")
+        .expect("write destructive Redis Lua fixture");
+    let command = format!("redis-cli --eval {}", script.display());
+
+    let result = Eval::new(LayeredAllowlist::default()).eval(&command);
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command has no destructive token; argv file analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("Redis file denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(info.pattern_name.as_deref(), Some("flushall"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.redis",
+        "flushall",
+        AllowlistLayer::Project,
+    ))
+    .eval(&command);
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted Redis file match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("flushall"));
+}
+
+#[test]
+fn redis_reconstructed_stdin_code_denies_but_x_mode_data_stdin_allows() {
+    let eval = Eval::new(LayeredAllowlist::default());
+    let code = eval.eval("printf 'FLUSH%s' ALL | redis-cli");
+    assert_eq!(code.decision, EvaluationDecision::Deny);
+    let info = code
+        .pattern_info
+        .as_ref()
+        .expect("Redis stdin-code denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(info.pattern_name.as_deref(), Some("flushall"));
+
+    let data = eval.eval("printf 'FLUSH%s' ALL | redis-cli -x SET note");
+    assert_eq!(
+        data.decision,
+        EvaluationDecision::Allow,
+        "-x consumes stdin as a data value rather than Redis command code"
+    );
+}
+
+#[test]
+fn redis_dynamic_code_operand_remains_fail_closed() {
+    let result =
+        Eval::new(LayeredAllowlist::default()).eval("redis-cli -t 1 \"$(printf FLUSHALL)\"");
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(
+        result
+            .pattern_info
+            .as_ref()
+            .and_then(|info| info.pack_id.as_deref()),
+        Some("database.redis")
+    );
+}
