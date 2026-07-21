@@ -58,6 +58,12 @@ impl HistorySink for crate::history::HistoryWriter {
     }
 }
 
+impl HistorySink for crate::history::HistorySender {
+    fn log(&self, entry: CommandEntry) {
+        crate::history::HistorySender::log(self, entry);
+    }
+}
+
 /// Protocol-agnostic evaluation request built by each shell.
 ///
 /// Every shell (hook / batch / MCP) differs only in the [`OutputAdapter`] it

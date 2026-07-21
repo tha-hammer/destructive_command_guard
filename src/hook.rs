@@ -379,6 +379,28 @@ pub enum HookProtocol {
     Antigravity,
 }
 
+/// Map a hook wire protocol to the agent-type label recorded on history rows.
+///
+/// A protocol that names its agent (Codex/Gemini/...) resolves directly;
+/// `ClaudeCompatible` falls back to the env/process-detected agent. Shared by
+/// the hook and batch entrypoints so both stamp history rows identically.
+#[must_use]
+pub fn history_agent_type_for_protocol(
+    protocol: HookProtocol,
+    detected_agent: &crate::agent::Agent,
+) -> &str {
+    use crate::agent::Agent;
+    match protocol {
+        HookProtocol::Codex => Agent::CodexCli.config_key(),
+        HookProtocol::Gemini => Agent::GeminiCli.config_key(),
+        HookProtocol::Copilot => Agent::CopilotCli.config_key(),
+        HookProtocol::Hermes => Agent::Hermes.config_key(),
+        HookProtocol::Grok => Agent::Grok.config_key(),
+        HookProtocol::Antigravity => Agent::Antigravity.config_key(),
+        HookProtocol::ClaudeCompatible => detected_agent.config_key(),
+    }
+}
+
 /// A shell command extracted from a hook request together with its execution
 /// context.
 ///

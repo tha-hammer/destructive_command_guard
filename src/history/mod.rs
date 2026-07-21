@@ -247,6 +247,54 @@ impl HistoryWriter {
     pub fn detach_worker_on_drop(&mut self) {
         self.wait_for_worker_on_drop = false;
     }
+
+    /// Return a `Send` logging handle onto this writer's async channel.
+    ///
+    /// `HistoryWriter` is not `Sync` (its `mpsc::Sender` is `Send` but not
+    /// `Sync`), so `&HistoryWriter` cannot be shared across rayon threads. Each
+    /// clone of the returned [`HistorySender`] owns an independent `Send`
+    /// sender — the batch-mode (Behavior 2) parallel logging path.
+    #[must_use]
+    pub fn sender(&self) -> HistorySender {
+        HistorySender {
+            sender: self.sender.clone(),
+            redaction_mode: self.redaction_mode,
+            session_id: self.session_id.clone(),
+        }
+    }
+}
+
+/// A `Send` logging handle cloned from a [`HistoryWriter`].
+///
+/// Holds a cloned async sender plus the writer's redaction mode and session id,
+/// so it reproduces [`HistoryWriter::log`] exactly while being cheaply cloneable
+/// per rayon thread (Behavior 2 batch parallelism).
+#[derive(Clone)]
+pub struct HistorySender {
+    sender: Option<mpsc::Sender<HistoryMessage>>,
+    redaction_mode: HistoryRedactionMode,
+    session_id: String,
+}
+
+impl HistorySender {
+    /// Queue a history entry for asynchronous persistence.
+    ///
+    /// Mirrors [`HistoryWriter::log`]: applies redaction, stamps the session id,
+    /// and enqueues the entry onto the shared worker channel.
+    pub fn log(&self, mut entry: CommandEntry) {
+        entry.command = redact_for_history(&entry.command, self.redaction_mode);
+        if entry.session_id.is_none() && !self.session_id.is_empty() {
+            entry.session_id = Some(self.session_id.clone());
+        }
+        if let Some(sender) = &self.sender {
+            if let Err(e) = sender.send(HistoryMessage::Entry(Box::new(entry))) {
+                warn!(
+                    error = %e,
+                    "Failed to send history entry - worker thread unavailable"
+                );
+            }
+        }
+    }
 }
 
 impl Drop for HistoryWriter {

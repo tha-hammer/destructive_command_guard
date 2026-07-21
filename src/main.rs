@@ -104,18 +104,6 @@ fn history_db_path(config: &destructive_command_guard::config::HistoryConfig) ->
     config.expanded_database_path()
 }
 
-fn history_agent_type_for_protocol(protocol: hook::HookProtocol, detected_agent: &Agent) -> &str {
-    match protocol {
-        hook::HookProtocol::Codex => Agent::CodexCli.config_key(),
-        hook::HookProtocol::Gemini => Agent::GeminiCli.config_key(),
-        hook::HookProtocol::Copilot => Agent::CopilotCli.config_key(),
-        hook::HookProtocol::Hermes => Agent::Hermes.config_key(),
-        hook::HookProtocol::Grok => Agent::Grok.config_key(),
-        hook::HookProtocol::Antigravity => Agent::Antigravity.config_key(),
-        hook::HookProtocol::ClaudeCompatible => detected_agent.config_key(),
-    }
-}
-
 fn effective_agent_for_hook_protocol(
     protocol: hook::HookProtocol,
     detected_agent: &Agent,
@@ -587,7 +575,7 @@ fn main() {
     let command = extracted_command.command;
     let hook_protocol = extracted_command.protocol;
     let shell_dialect = extracted_command.dialect;
-    let history_agent_type = history_agent_type_for_protocol(hook_protocol, &detected_agent);
+    let history_agent_type = hook::history_agent_type_for_protocol(hook_protocol, &detected_agent);
     let effective_agent = effective_agent_for_hook_protocol(hook_protocol, &detected_agent);
 
     // Refuse oversized commands conservatively. The limit bounds every later
@@ -1130,15 +1118,15 @@ mod tests {
         #[test]
         fn history_agent_type_prefers_definitive_hook_protocols() {
             assert_eq!(
-                history_agent_type_for_protocol(hook::HookProtocol::Codex, &Agent::Unknown),
+                hook::history_agent_type_for_protocol(hook::HookProtocol::Codex, &Agent::Unknown),
                 "codex-cli"
             );
             assert_eq!(
-                history_agent_type_for_protocol(hook::HookProtocol::Gemini, &Agent::Unknown),
+                hook::history_agent_type_for_protocol(hook::HookProtocol::Gemini, &Agent::Unknown),
                 "gemini-cli"
             );
             assert_eq!(
-                history_agent_type_for_protocol(hook::HookProtocol::Copilot, &Agent::Unknown),
+                hook::history_agent_type_for_protocol(hook::HookProtocol::Copilot, &Agent::Unknown),
                 "copilot-cli"
             );
         }
@@ -1148,7 +1136,10 @@ mod tests {
             let custom = Agent::Custom("internal-agent".to_string());
 
             assert_eq!(
-                history_agent_type_for_protocol(hook::HookProtocol::ClaudeCompatible, &custom),
+                hook::history_agent_type_for_protocol(
+                    hook::HookProtocol::ClaudeCompatible,
+                    &custom
+                ),
                 "internal-agent"
             );
         }
