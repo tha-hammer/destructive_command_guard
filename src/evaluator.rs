@@ -54,6 +54,7 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
+use crate::packs::database::file_path_may_read_stdin;
 use crate::packs::{
     PatternSuggestion, REGISTRY, pack_aware_quick_reject, pack_aware_quick_reject_with_normalized,
 };
@@ -7911,16 +7912,6 @@ fn analyze_redis_cli_args(args: &[String]) -> RedisCliAnalysis<'_> {
     analysis
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_redis_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool) {
-    let analysis = analyze_redis_cli_args(args);
-    (
-        analysis.code_values,
-        analysis.file_values,
-        analysis.reads_stdin_as_code,
-    )
-}
-
 #[derive(Debug, Default)]
 struct PsqlCliAnalysis<'a> {
     code_values: Vec<&'a str>,
@@ -8137,15 +8128,6 @@ fn command_file_operand<'a>(line: &'a str, commands: &[&str]) -> Option<CommandF
             .filter(|value| !value.is_empty())
             .map_or(CommandFileOperand::Missing, CommandFileOperand::Path),
     )
-}
-
-fn file_path_may_read_stdin(path: &str) -> bool {
-    let normalized = path.trim().trim_matches(['\'', '"']);
-    matches!(
-        normalized,
-        "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
-    ) || normalized.starts_with("/dev/fd/0/")
-        || normalized.starts_with("/proc/self/fd/0/")
 }
 
 #[derive(Debug, Default)]
