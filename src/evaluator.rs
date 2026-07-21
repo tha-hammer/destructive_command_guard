@@ -15119,6 +15119,13 @@ pub trait LegacyDestructivePattern {
     fn reason(&self) -> &str;
 }
 
+// NOTE (Issue #2): these legacy trait impls are the ONE permitted place in this
+// file that touches `pattern.regex` directly. They belong to the dead
+// `evaluate_command_with_legacy` path, whose only caller is a `#[test]`
+// (`config_block_override_wins_over_overlapping_allow_in_legacy_path`) — there is no
+// production call site. Every live destructive-pattern scan now goes through
+// `Pack::check_with_allowlist`. The grep gate in
+// `tests/evaluator_no_direct_regex_gate.rs` allows exactly this region.
 impl LegacySafePattern for crate::packs::SafePattern {
     fn is_match(&self, cmd: &str) -> bool {
         self.regex.is_match(cmd)
