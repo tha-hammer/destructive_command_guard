@@ -71,6 +71,7 @@ pub mod error_codes;
 pub mod evaluator;
 pub mod exit_codes;
 pub mod git;
+pub mod handler;
 pub mod heredoc;
 pub mod highlight;
 pub mod history;
