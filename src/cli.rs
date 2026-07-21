@@ -13,13 +13,14 @@ use crate::config::{Config, ConfigFileLayer, ConfigFileStatus, ConfigSourceOutco
 use crate::evaluator::{
     DEFAULT_WINDOW_WIDTH, EvaluationDecision, EvaluationResult, MatchSource,
     evaluate_command_with_pack_order, evaluate_command_with_pack_order_deadline_at_path,
-    evaluate_command_with_pack_order_deadline_at_path_in_dialect,
 };
 use crate::exit_codes::{EXIT_DENIED, EXIT_WARNING};
+use crate::handler;
 use crate::highlight::{HighlightSpan, format_highlighted_command, should_use_color};
 use crate::history::{
-    ExportOptions, HistoryDb, HistoryStats, InteractiveAllowlistAuditEntry,
-    InteractiveAllowlistOptionType, Outcome, SuggestionAction, SuggestionAuditEntry,
+    ENV_HISTORY_DB_PATH, ExportOptions, HistoryDb, HistorySender, HistoryStats, HistoryWriter,
+    InteractiveAllowlistAuditEntry, InteractiveAllowlistOptionType, Outcome, SuggestionAction,
+    SuggestionAuditEntry,
 };
 use crate::interactive::{
     AllowlistScope, InteractiveConfig, InteractiveResult, check_interactive_available,
@@ -2440,6 +2441,24 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
     };
 
+    // Batch history writes (Behavior 2). Off by default (`history.enabled`), so
+    // batch never touches the DB unless the operator opts in — the ambient
+    // DCG_HISTORY_DB is honoured, matching the hook path. The writer owns the
+    // async worker and flushes on drop at the end of this function; each rayon
+    // thread logs through its own cloned `Send` sender (`HistorySender`).
+    let detected_agent = crate::agent::detect_agent();
+    let history_writer = if config.history.enabled {
+        let db_path = std::env::var(ENV_HISTORY_DB_PATH)
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| config.history.expanded_database_path());
+        Some(HistoryWriter::new(db_path, &config.history))
+    } else {
+        None
+    };
+    let history_sink_seed: Option<HistorySender> =
+        history_writer.as_ref().map(HistoryWriter::sender);
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut stdout_lock = stdout.lock();
@@ -2473,19 +2492,26 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
         let mut results: Vec<(usize, BatchHookOutput)> = {
             use rayon::prelude::*;
 
+            // `map_with` clones the sink seed per rayon thread: `HistorySender`
+            // is `Send + Clone` but not `Sync`, so each thread must own its
+            // clone rather than share one across threads.
             lines
                 .into_par_iter()
-                .map(|(order, line)| {
+                .map_with(history_sink_seed.clone(), |seed, (order, line)| {
+                    let sink = seed.as_ref().map(|s| s as &dyn handler::HistorySink);
                     (
                         order,
                         evaluate_batch_line(
                             &line,
+                            config,
+                            &detected_agent,
                             &enabled_keywords,
                             &ordered_packs,
                             keyword_index.as_ref(),
                             &compiled_overrides,
                             &allowlists,
                             &heredoc_settings,
+                            sink,
                         ),
                     )
                 })
@@ -2496,16 +2522,22 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
         let mut results: Vec<(usize, BatchHookOutput)> = lines
             .into_iter()
             .map(|(order, line)| {
+                let sink = history_sink_seed
+                    .as_ref()
+                    .map(|s| s as &dyn handler::HistorySink);
                 (
                     order,
                     evaluate_batch_line(
                         &line,
+                        config,
+                        &detected_agent,
                         &enabled_keywords,
                         &ordered_packs,
                         keyword_index.as_ref(),
                         &compiled_overrides,
                         &allowlists,
                         &heredoc_settings,
+                        sink,
                     ),
                 )
             })
@@ -2558,14 +2590,20 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
                 continue;
             }
 
+            let sink = history_sink_seed
+                .as_ref()
+                .map(|s| s as &dyn handler::HistorySink);
             let mut result = evaluate_batch_line(
                 &line,
+                config,
+                &detected_agent,
                 &enabled_keywords,
                 &ordered_packs,
                 keyword_index.as_ref(),
                 &compiled_overrides,
                 &allowlists,
                 &heredoc_settings,
+                sink,
             );
             // Fail-closed: an unparseable line is a DENY, not a passive error
             // (issue #160).
@@ -2601,19 +2639,101 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
     Ok(exit_code)
 }
 
+/// Output adapter that captures the shared handler's decision into a
+/// [`BatchHookOutput`] (Behavior 2). Batch has no wire framing; "render" means
+/// map the outcome projection into the batch JSON shape.
+#[derive(Default)]
+struct BatchOutputAdapter {
+    captured: Option<BatchHookOutput>,
+}
+
+impl BatchOutputAdapter {
+    fn into_output(self) -> BatchHookOutput {
+        self.captured.unwrap_or(BatchHookOutput {
+            index: 0,
+            decision: "allow",
+            rule_id: None,
+            pack_id: None,
+            error: None,
+        })
+    }
+}
+
+impl handler::OutputAdapter for BatchOutputAdapter {
+    fn render_deny(&mut self, outcome: &handler::HandlerOutcome) {
+        // Reproduce the pre-consolidation batch rule_id / pack_id shape.
+        let (rule_id, pack_id) = outcome.pattern_info.as_ref().map_or((None, None), |info| {
+            let rule_id = match (&info.pack_id, &info.pattern_name) {
+                (Some(p), Some(pat)) => Some(format!("{p}:{pat}")),
+                (Some(p), None) => Some(p.clone()),
+                _ => None,
+            };
+            (rule_id, info.pack_id.clone())
+        });
+        self.captured = Some(BatchHookOutput {
+            index: 0,
+            decision: "deny",
+            rule_id,
+            pack_id,
+            error: None,
+        });
+    }
+
+    fn render_warn(&mut self, _outcome: &handler::HandlerOutcome) {
+        // A warn-downgraded command is allowed (not blocked) — this is the
+        // post-policy parity signal batch previously lacked.
+        self.captured = Some(BatchHookOutput {
+            index: 0,
+            decision: "allow",
+            rule_id: None,
+            pack_id: None,
+            error: None,
+        });
+    }
+
+    fn render_allow(&mut self, _outcome: &handler::HandlerOutcome) {
+        self.captured = Some(BatchHookOutput {
+            index: 0,
+            decision: "allow",
+            rule_id: None,
+            pack_id: None,
+            error: None,
+        });
+    }
+
+    fn render_indeterminate(&mut self, _outcome: &handler::HandlerOutcome) {
+        self.captured = Some(BatchHookOutput {
+            index: 0,
+            decision: "indeterminate",
+            rule_id: None,
+            pack_id: None,
+            error: Some(INDETERMINATE_REASON.to_string()),
+        });
+    }
+}
+
 /// Evaluate a single batch line and return the result.
 ///
 /// The returned `index` is a placeholder (`0`); the caller assigns the real
 /// emit index so that skipped blank lines do not consume an index (issue #154).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+///
+/// Behavior 2: routes through the shared `handle_evaluation_request` so batch
+/// gains config-policy resolution, confidence, deadline, and (when
+/// `history_sink` is supplied) history writes — closing the hook↔batch parity
+/// gap. Batch supplies no `pending_store` (no allow-once issuance) and no
+/// graduation counter (hook-only in Phase 1).
+#[allow(clippy::too_many_arguments)]
 fn evaluate_batch_line(
     line: &str,
+    config: &Config,
+    detected_agent: &crate::agent::Agent,
     enabled_keywords: &[&str],
     ordered_packs: &[String],
     keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
     compiled_overrides: &crate::config::CompiledOverrides,
     allowlists: &crate::allowlist::LayeredAllowlist,
     heredoc_settings: &crate::config::HeredocSettings,
+    history_sink: Option<&dyn handler::HistorySink>,
 ) -> BatchHookOutput {
     // Strip a leading UTF-8 BOM (U+FEFF). It can only appear on the first
     // physical line of stdin, but stripping per-line is harmless and ensures a
@@ -2658,62 +2778,49 @@ fn evaluate_batch_line(
         };
     };
     let command = extracted_command.command;
+    let protocol = extracted_command.protocol;
+    let shell_dialect = extracted_command.dialect;
 
-    // Evaluate the command
-    let project_path = std::env::current_dir().ok();
-    let eval_result = evaluate_command_with_pack_order_deadline_at_path_in_dialect(
-        &command,
+    let cwd_path = std::env::current_dir().ok();
+    let working_dir = cwd_path.as_ref().map_or_else(
+        || "<unknown>".to_string(),
+        |path| path.to_string_lossy().to_string(),
+    );
+    let history_agent_type = crate::hook::history_agent_type_for_protocol(protocol, detected_agent);
+
+    // Batch gets the same deadline as the hook, for parity (issue: batch had
+    // none). Fresh per line, matching the per-process hook budget.
+    let deadline = crate::perf::Deadline::new(
+        config
+            .general
+            .hook_timeout_ms
+            .map_or(crate::perf::HOOK_EVALUATION_BUDGET, |ms| {
+                std::time::Duration::from_millis(ms.max(crate::perf::MIN_HOOK_TIMEOUT_MS))
+            }),
+    );
+
+    let input = handler::HandlerInput {
+        command: &command,
+        hook_protocol: protocol,
+        history_agent_type,
+        cwd_path: cwd_path.as_deref(),
+        working_dir: &working_dir,
         enabled_keywords,
         ordered_packs,
         keyword_index,
         compiled_overrides,
         allowlists,
         heredoc_settings,
-        None,
-        project_path.as_deref(), // scope path-aware allowlist entries (#186)
-        None,                    // No deadline for batch mode
-        extracted_command.dialect,
-    );
+        shell_dialect,
+        deadline: Some(&deadline),
+        config,
+        history_sink,
+        pending_store: None, // batch: no allow-once issuance (Decision #2)
+    };
 
-    match eval_result.decision {
-        EvaluationDecision::Allow => BatchHookOutput {
-            index: 0,
-            decision: "allow",
-            rule_id: None,
-            pack_id: None,
-            error: None,
-        },
-        EvaluationDecision::Deny => {
-            // Extract pattern info for deny decisions
-            let (rule_id, pack_id) =
-                eval_result
-                    .pattern_info
-                    .as_ref()
-                    .map_or((None, None), |info| {
-                        let rule_id = match (&info.pack_id, &info.pattern_name) {
-                            (Some(p), Some(pat)) => Some(format!("{p}:{pat}")),
-                            (Some(p), None) => Some(p.clone()),
-                            _ => None,
-                        };
-                        (rule_id, info.pack_id.clone())
-                    });
-
-            BatchHookOutput {
-                index: 0,
-                decision: "deny",
-                rule_id,
-                pack_id,
-                error: None,
-            }
-        }
-        EvaluationDecision::Indeterminate => BatchHookOutput {
-            index: 0,
-            decision: "indeterminate",
-            rule_id: None,
-            pack_id: None,
-            error: Some(INDETERMINATE_REASON.to_string()),
-        },
-    }
+    let mut adapter = BatchOutputAdapter::default();
+    let _ = handler::handle_evaluation_request(input, &mut adapter);
+    adapter.into_output()
 }
 
 /// List all packs and their status
@@ -14793,18 +14900,23 @@ mod tests {
 
     fn process_batch_lines(lines: &[&str]) -> Vec<BatchHookOutput> {
         let ctx = build_batch_eval_context();
+        let config = Config::default();
+        let agent = crate::agent::Agent::Unknown;
         lines
             .iter()
             .enumerate()
             .map(|(index, line)| {
                 let mut result = evaluate_batch_line(
                     line,
+                    &config,
+                    &agent,
                     &ctx.enabled_keywords,
                     &ctx.ordered_packs,
                     ctx.keyword_index.as_ref(),
                     &ctx.compiled_overrides,
                     &ctx.allowlists,
                     &ctx.heredoc_settings,
+                    None,
                 );
                 result.index = index;
                 result
