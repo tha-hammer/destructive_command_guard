@@ -24,26 +24,23 @@ use destructive_command_guard::allowlist::LayeredAllowlist;
 use destructive_command_guard::cli::{self, Cli};
 // Exit codes are used by cli.rs for robot mode; main.rs uses them for hook mode errors
 use destructive_command_guard::config::Config;
+use destructive_command_guard::evaluator::EvaluationDecision;
 #[cfg(test)]
 use destructive_command_guard::evaluator::evaluate_command_with_pack_order_deadline_at_path;
-use destructive_command_guard::evaluator::{
-    EvaluationDecision, MatchSource, evaluate_command_with_pack_order_deadline_at_path_in_dialect,
-};
 #[allow(unused_imports)]
 use destructive_command_guard::exit_codes::{EXIT_DENIED, EXIT_PARSE_ERROR, EXIT_SUCCESS};
+use destructive_command_guard::handler;
 use destructive_command_guard::history::{
-    CommandEntry, ENV_HISTORY_DB_PATH, HistoryWriter, Outcome as HistoryOutcome,
+    ENV_HISTORY_DB_PATH, HistoryWriter, Outcome as HistoryOutcome,
 };
 use destructive_command_guard::hook;
 use destructive_command_guard::load_default_allowlists;
-use destructive_command_guard::normalize::normalize_command;
+use destructive_command_guard::packs::REGISTRY;
 use destructive_command_guard::packs::load_external_packs;
 #[cfg(test)]
 use destructive_command_guard::packs::pack_aware_quick_reject;
-use destructive_command_guard::packs::{DecisionMode, REGISTRY};
-use destructive_command_guard::pending_exceptions::{PendingExceptionStore, log_maintenance};
+use destructive_command_guard::pending_exceptions::PendingExceptionStore;
 use destructive_command_guard::perf::{Deadline, HOOK_EVALUATION_BUDGET};
-use destructive_command_guard::sanitize_for_pattern_matching;
 // Import HookInput for parsing stdin JSON in hook mode
 #[cfg(test)]
 use destructive_command_guard::hook::HookInput;
@@ -52,7 +49,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Build metadata from vergen (set by build.rs)
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -107,31 +104,6 @@ fn history_db_path(config: &destructive_command_guard::config::HistoryConfig) ->
     config.expanded_database_path()
 }
 
-fn build_history_entry(
-    agent_type: &str,
-    command: &str,
-    working_dir: &str,
-    outcome: HistoryOutcome,
-    eval_duration: Duration,
-    pack_id: Option<&str>,
-    pattern_name: Option<&str>,
-    allowlist_layer: Option<&str>,
-) -> CommandEntry {
-    let eval_duration_us = u64::try_from(eval_duration.as_micros()).unwrap_or(u64::MAX);
-
-    CommandEntry {
-        agent_type: agent_type.to_string(),
-        working_dir: working_dir.to_string(),
-        command: command.to_string(),
-        outcome,
-        pack_id: pack_id.map(str::to_string),
-        pattern_name: pattern_name.map(str::to_string),
-        eval_duration_us,
-        allowlist_layer: allowlist_layer.map(str::to_string),
-        ..Default::default()
-    }
-}
-
 fn history_agent_type_for_protocol(protocol: hook::HookProtocol, detected_agent: &Agent) -> &str {
     match protocol {
         hook::HookProtocol::Codex => Agent::CodexCli.config_key(),
@@ -156,58 +128,6 @@ fn effective_agent_for_hook_protocol(
         hook::HookProtocol::Grok => Agent::Grok,
         hook::HookProtocol::Antigravity => Agent::Antigravity,
         hook::HookProtocol::ClaudeCompatible => detected_agent.clone(),
-    }
-}
-
-const INDETERMINATE_HISTORY_PACK: &str = "dcg.internal";
-const INDETERMINATE_HISTORY_PATTERN: &str = "evaluation-deadline";
-
-fn format_indeterminate_reason(stage: &str, budget: Duration) -> String {
-    format!(
-        "DCG could not complete safety evaluation within {}ms (stage: {stage}); \
-         command was not verified. Review manually or increase hook_timeout_ms.",
-        budget.as_millis()
-    )
-}
-
-/// Publish one conservative protocol decision for every deadline exit path.
-///
-/// Deadline exhaustion is not an allow: Claude/Copilot can ask the operator,
-/// while protocols without an `ask` decision receive their documented block
-/// response. The protocol response is flushed before best-effort history is
-/// queued, and the history worker is detached before return: once the
-/// evaluation budget is exhausted, no audit sink may delay hook-process exit.
-/// History uses `Warn` as the closest existing non-Allow audit outcome and an
-/// internal synthetic rule identity so deadline events remain independently
-/// queryable without a schema migration.
-fn handle_indeterminate_evaluation(
-    protocol: hook::HookProtocol,
-    history_writer: Option<&mut HistoryWriter>,
-    history_agent_type: &str,
-    command: &str,
-    working_dir: &str,
-    stage: &str,
-    deadline: &Deadline,
-) {
-    let elapsed = deadline.elapsed();
-    let budget = deadline.max_duration();
-
-    let reason = format_indeterminate_reason(stage, budget);
-    hook::output_indeterminate_for_protocol(protocol, &reason);
-
-    if let Some(writer) = history_writer {
-        let entry = build_history_entry(
-            history_agent_type,
-            command,
-            working_dir,
-            HistoryOutcome::Warn,
-            elapsed,
-            Some(INDETERMINATE_HISTORY_PACK),
-            Some(INDETERMINATE_HISTORY_PATTERN),
-            None,
-        );
-        writer.log(entry);
-        writer.detach_worker_on_drop();
     }
 }
 
@@ -268,7 +188,7 @@ fn handle_unparseable_hook_input(
             HistoryOutcome::Allow
         };
         let writer = HistoryWriter::new(history_db_path(&config.history), &config.history);
-        let entry = build_history_entry(
+        let entry = handler::build_history_entry(
             detected_agent.config_key(),
             "<unparseable hook input>",
             &working_dir,
@@ -744,283 +664,45 @@ fn main() {
         }
     }
 
-    if deadline.is_exceeded() {
-        handle_indeterminate_evaluation(
-            hook_protocol,
-            history_writer.as_mut(),
-            history_agent_type,
-            &command,
-            &working_dir,
-            "pre_evaluation",
-            &deadline,
-        );
-        return;
-    }
+    // Allow-once issuance store (hook mode issues codes on deny). Construction
+    // is side-effect-free; the file is only touched on `record_block`.
+    let pending_store =
+        PendingExceptionStore::new(PendingExceptionStore::default_path(cwd_path.as_deref()));
 
-    // Use the shared evaluator for hook mode parity with `dcg test`.
-    let eval_start = Instant::now();
-    let result = evaluate_command_with_pack_order_deadline_at_path_in_dialect(
-        &command,
-        &enabled_keywords,
-        &ordered_packs,
-        keyword_index.as_ref(),
-        &compiled_overrides,
-        &allowlists,
-        &heredoc_settings,
-        None,                // allow_once_audit
-        cwd_path.as_deref(), // project_path: scopes path-aware allowlist entries (#186)
-        Some(&deadline),
+    // Delegate the evaluation sequence (deadline-check -> evaluate -> budget-skip
+    // -> history writes -> policy/confidence -> rebase-recovery -> allow-once
+    // issuance -> render) to the shared handler. The hook shell is now a thin
+    // builder + adapter over `handle_evaluation_request`.
+    let input = handler::HandlerInput {
+        command: &command,
+        hook_protocol,
+        history_agent_type,
+        cwd_path: cwd_path.as_deref(),
+        working_dir: &working_dir,
+        enabled_keywords: &enabled_keywords,
+        ordered_packs: &ordered_packs,
+        keyword_index: keyword_index.as_ref(),
+        compiled_overrides: &compiled_overrides,
+        allowlists: &allowlists,
+        heredoc_settings: &heredoc_settings,
         shell_dialect,
-    );
-
-    // NOTE: External packs from custom_paths are now checked in evaluate_command()
-    // alongside built-in packs, so no separate fallback check is needed here.
-
-    let eval_duration = eval_start.elapsed();
-
-    if result.decision == EvaluationDecision::Indeterminate || result.skipped_due_to_budget {
-        handle_indeterminate_evaluation(
-            hook_protocol,
-            history_writer.as_mut(),
-            history_agent_type,
-            &command,
-            &working_dir,
-            "evaluation",
-            &deadline,
-        );
-        return;
-    }
-
-    if result.decision != EvaluationDecision::Deny {
-        if let Some(writer) = history_writer.as_ref() {
-            let mut pack_id = None;
-            let mut pattern_name = None;
-            let mut allowlist_layer = None;
-
-            if let Some(override_) = result.allowlist_override.as_ref() {
-                allowlist_layer = Some(override_.layer.label());
-                pack_id = override_.matched.pack_id.as_deref();
-                pattern_name = override_.matched.pattern_name.as_deref();
-            }
-
-            let entry = build_history_entry(
-                history_agent_type,
-                &command,
-                &working_dir,
-                HistoryOutcome::Allow,
-                eval_duration,
-                pack_id,
-                pattern_name,
-                allowlist_layer,
-            );
-            writer.log(entry);
-        }
-        return;
-    }
-
-    let Some(ref info) = result.pattern_info else {
-        // Fail open: structurally unexpected, but hook safety wins.
-        if let Some(writer) = history_writer.as_ref() {
-            let entry = build_history_entry(
-                history_agent_type,
-                &command,
-                &working_dir,
-                HistoryOutcome::Allow,
-                eval_duration,
-                None,
-                None,
-                None,
-            );
-            writer.log(entry);
-        }
-        return;
+        deadline: Some(&deadline),
+        config: &config,
+        history_sink: history_writer
+            .as_ref()
+            .map(|writer| writer as &dyn handler::HistorySink),
+        pending_store: Some(&pending_store),
     };
 
-    let pack = info.pack_id.as_deref();
-    let mut mode = match info.source {
-        MatchSource::Pack | MatchSource::HeredocAst => {
-            config
-                .policy()
-                .resolve_mode(pack, info.pattern_name.as_deref(), info.severity)
-        }
-        // Never downgrade explicit blocks.
-        MatchSource::ConfigOverride | MatchSource::LegacyPattern => DecisionMode::Deny,
-    };
+    let mut adapter = handler::HookOutputAdapter::new(hook_protocol);
+    let outcome = handler::handle_evaluation_request(input, &mut adapter);
 
-    // Apply confidence scoring (if enabled) to potentially downgrade Deny to Warn.
-    // Only applies to pack/heredoc matches, not config overrides.
-    if matches!(info.source, MatchSource::Pack | MatchSource::HeredocAst) {
-        let sanitized = sanitize_for_pattern_matching(&command);
-        let normalized_command = normalize_command(&command);
-        let normalized_sanitized = normalize_command(sanitized.as_ref());
-
-        let mut confidence_command = command.as_str();
-        let mut confidence_sanitized: Option<&str> = None;
-
-        if normalized_command.len() == normalized_sanitized.len() {
-            confidence_command = normalized_command.as_ref();
-            if sanitized.as_ref() != command {
-                confidence_sanitized = Some(normalized_sanitized.as_ref());
-            }
-        }
-
-        let confidence_result = destructive_command_guard::apply_confidence_scoring(
-            confidence_command,
-            confidence_sanitized,
-            &result,
-            mode,
-            &config.confidence,
-        );
-        mode = confidence_result.mode;
-    }
-
-    let pattern = info.pattern_name.as_deref();
-    let explanation = info.explanation.as_deref();
-
-    // Rebase-recovery unblock (issue #104).
-    //
-    // Before emitting a hard deny, check whether this is one of the narrow
-    // "recovery" patterns (`checkout-discard`, `restore-worktree`, etc.)
-    // AND a recovery signal is active: either a rebase is in progress
-    // (`.git/rebase-merge/` or `.git/rebase-apply/`) or a short-lived
-    // `dcg rebase-recover` permit was issued. If yes, convert the deny
-    // into an allow with a stderr note and (for the permit case) consume
-    // the cookie so subsequent unrelated commands stay blocked.
-    //
-    // Safety: only fires when BOTH (a) the matched pattern is on the
-    // small recovery allowlist, AND (b) a recovery signal is active.
-    // Outside this narrow window the original deny path is unchanged.
-    if matches!(mode, DecisionMode::Deny) {
-        if let Some(cwd_ref) = cwd_path.as_deref() {
-            if let Some(reason) = destructive_command_guard::rebase_recovery::should_allow_recovery(
-                cwd_ref, pack, pattern,
-            ) {
-                // Consume the permit if that's why we allowed (single-shot).
-                if matches!(
-                    reason,
-                    destructive_command_guard::rebase_recovery::RecoveryReason::ActivePermit(_)
-                ) {
-                    destructive_command_guard::rebase_recovery::consume_permit(cwd_ref);
-                }
-                // Inform on stderr (visible to the agent and to humans).
-                // Stays silent when stderr isn't a TTY and robot mode is on,
-                // but the message itself is always safe to emit.
-                eprintln!(
-                    "[dcg] Allowing `{}` → rebase-recovery mode ({})",
-                    pattern.unwrap_or("<unknown>"),
-                    reason.label()
-                );
-                if let Some(writer) = history_writer.as_ref() {
-                    let entry = build_history_entry(
-                        history_agent_type,
-                        &command,
-                        &working_dir,
-                        HistoryOutcome::Allow,
-                        eval_duration,
-                        pack,
-                        pattern,
-                        Some("rebase-recovery"),
-                    );
-                    writer.log(entry);
-                }
-                return;
-            }
-        }
-    }
-
-    if let Some(writer) = history_writer.as_ref() {
-        let outcome = match mode {
-            DecisionMode::Deny => HistoryOutcome::Deny,
-            DecisionMode::Warn => HistoryOutcome::Warn,
-            DecisionMode::Log => HistoryOutcome::Allow,
-        };
-        let entry = build_history_entry(
-            history_agent_type,
-            &command,
-            &working_dir,
-            outcome,
-            eval_duration,
-            pack,
-            pattern,
-            None,
-        );
-        writer.log(entry);
-    }
-
-    match mode {
-        DecisionMode::Deny => {
-            let store_path = PendingExceptionStore::default_path(cwd_path.as_deref());
-            let store = PendingExceptionStore::new(store_path);
-            let reason = match (pack, pattern) {
-                (Some(pack_id), Some(pattern_name)) => {
-                    format!("{pack_id}:{pattern_name} - {}", info.reason)
-                }
-                _ => info.reason.clone(),
-            };
-
-            let mut allow_once_info: Option<hook::AllowOnceInfo> = None;
-            if let Ok((record, maintenance)) = store.record_block(
-                &command,
-                &working_dir,
-                &reason,
-                &config.logging.redaction,
-                false,
-                Some(format!("{:?}", info.source)),
-                None,
-            ) {
-                allow_once_info = Some(hook::AllowOnceInfo {
-                    code: record.short_code,
-                    full_hash: record.full_hash,
-                });
-                if let Some(log_file) = config.general.log_file.as_deref() {
-                    let _ = log_maintenance(log_file, maintenance, "record_block");
-                }
-            }
-
-            let branch_ctx = if config.git_awareness.should_show_branch_in_output() {
-                result.branch_context.as_ref()
-            } else {
-                None
-            };
-            hook::output_denial_for_protocol(
-                hook_protocol,
-                &command,
-                &info.reason,
-                pack,
-                pattern,
-                explanation,
-                allow_once_info.as_ref(),
-                info.matched_span.as_ref(),
-                info.severity,
-                None, // confidence not yet available in PatternMatch
-                info.suggestions,
-                branch_ctx,
-            );
-
-            // Log if configured
-            if let Some(log_file) = &config.general.log_file {
-                let _ = hook::log_blocked_command(log_file, &command, &info.reason, pack);
-            }
-
-            // All deny protocols, including current Codex, return normally so
-            // buffered history is flushed by `HistoryWriter::Drop`. Codex gets
-            // a minimal stdout JSON denial from `output_denial_for_protocol`.
-        }
-        DecisionMode::Warn => {
-            hook::output_warning_for_protocol(
-                hook_protocol,
-                &command,
-                &info.reason,
-                pack,
-                pattern,
-                explanation,
-            );
-        }
-        DecisionMode::Log => {
-            // Silent allow; optionally log to file for history.
-            if let Some(log_file) = &config.general.log_file {
-                let _ = hook::log_blocked_command(log_file, &command, &info.reason, pack);
-            }
+    // Deadline/indeterminate exits detach the history worker so an exhausted
+    // budget can never delay hook-process exit (preserves the former
+    // `handle_indeterminate_evaluation` behavior).
+    if outcome.decision == EvaluationDecision::Indeterminate {
+        if let Some(writer) = history_writer.as_mut() {
+            writer.detach_worker_on_drop();
         }
     }
 }
