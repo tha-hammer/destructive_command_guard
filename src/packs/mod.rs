@@ -839,7 +839,7 @@ fn deadline_is_exceeded(deadline: Option<&crate::perf::Deadline>) -> bool {
     deadline.is_some_and(crate::perf::Deadline::is_exceeded)
 }
 
-/// Slice-relative `span_is_inside_any_segment`: a span wholly contained by any range.
+/// Slice-relative segment de-dup check: a span wholly contained by any range.
 #[inline]
 fn span_inside_any_range((start, end): (usize, usize), ranges: &[(usize, usize)]) -> bool {
     ranges

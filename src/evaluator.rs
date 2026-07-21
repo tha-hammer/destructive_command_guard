@@ -12981,117 +12981,106 @@ fn evaluate_packs_with_allowlists_at_depth(
             continue; // Safe pattern match - skip this pack's destructive patterns
         }
 
-        for pattern in &pack.destructive_patterns {
-            if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH)
-            {
-                return EvaluationResult::indeterminate_due_to_budget();
-            }
-            if has_compound_segments
-                && pack_id == "core.git"
-                && pattern.name == Some("branch-force-delete")
-            {
-                // The semantic branch matcher already evaluated every command
-                // segment. Re-running this regex across the whole compound
-                // command would recreate cross-boundary and nested-data false
-                // positives.
-                continue;
-            }
-
-            // All severity levels are now evaluated. The policy layer in main.rs
-            // determines whether to deny, warn, or log based on severity and config.
-
-            let matched_span = pattern
-                .regex
-                .find(command_for_packs)
-                .map(|(start, end)| MatchSpan { start, end });
-
-            if deadline_exceeded(deadline) {
-                return EvaluationResult::indeterminate_due_to_budget();
-            }
-
-            let Some(span) = matched_span else {
-                continue;
+        // Route the full-command destructive scan through the single pack entrypoint.
+        // This site is un-offset (spans are already in `command_for_packs` space), so
+        // its `segment_ranges` are passed directly as the slice-relative de-dup ranges,
+        // and the compound-`core.git` blanket skip becomes a `BlanketSkipBranchForceDelete`
+        // gate. Both guards keep their exact original conditions.
+        let blanket_branch_gate = (has_compound_segments && pack_id == "core.git")
+            .then_some(crate::packs::BranchGate::BlanketSkipBranchForceDelete);
+        let dedup_ranges: &[(usize, usize)] =
+            if has_compound_segments && pack_id != "core.filesystem" {
+                &segment_ranges
+            } else {
+                &[]
             };
+        match pack.check_with_allowlist(
+            command_for_packs,
+            None,
+            crate::packs::SpanMode::Find,
+            dedup_ranges,
+            blanket_branch_gate,
+            deadline,
+            |name| allowlists.match_rule_at_path(pack_id, name, project_path),
+        ) {
+            crate::packs::PackCheckOutcome::Deny(hit) => {
+                let pattern = hit.pattern;
+                let reason = pattern.reason;
+                let mapped_span = hit
+                    .span_in_slice
+                    .map(|(start, end)| MatchSpan { start, end })
+                    .and_then(|span| map_span_with_offset(span, normalized_offset, original_len));
 
-            // Non-filesystem packs already checked each segment above, so skip
-            // duplicate full-command matches that sit wholly inside one segment.
-            // core.filesystem uses its specialized rm parser instead of that
-            // segment loop; keep its full-command regex fallback visible.
-            if has_compound_segments
-                && pack_id != "core.filesystem"
-                && span_is_inside_any_segment(span, &segment_ranges)
-            {
-                continue;
-            }
-
-            let reason = pattern.reason;
-            let mapped_span = map_span_with_offset(span, normalized_offset, original_len);
-            let preview = mapped_span
-                .as_ref()
-                .map(|span| extract_match_preview(original_command, span))
-                .or_else(|| Some(extract_match_preview(command_for_packs, &span)));
-
-            // Allowlist check: only applies when we have a stable match identity (named pattern).
-            if let Some(pattern_name) = pattern.name {
-                if let Some(hit) =
-                    allowlists.match_rule_at_path(pack_id, pattern_name, project_path)
-                {
-                    if first_allowlist_hit.is_none() {
-                        first_allowlist_hit = Some((
-                            PatternMatch {
-                                pack_id: Some(pack_id.clone()),
-                                pattern_name: Some(pattern_name.to_string()),
-                                severity: Some(pattern.severity),
-                                reason: reason.to_string(),
-                                source: MatchSource::Pack,
-                                matched_span: mapped_span,
-                                matched_text_preview: preview,
-                                explanation: pattern.explanation.map(str::to_string),
-                                suggestions: pattern.suggestions,
-                            },
-                            hit.layer,
-                            hit.entry.reason.clone(),
-                        ));
+                if let Some(pattern_name) = pattern.name {
+                    if let Some(mapped_span) = mapped_span {
+                        return EvaluationResult::denied_by_pack_pattern_with_span(
+                            pack_id,
+                            pattern_name,
+                            reason,
+                            pattern.explanation,
+                            pattern.severity,
+                            pattern.suggestions,
+                            original_command,
+                            mapped_span,
+                        );
                     }
 
-                    // Bypass only this rule and keep evaluating other rules/packs.
-                    continue;
-                }
-
-                if let Some(mapped_span) = mapped_span {
-                    return EvaluationResult::denied_by_pack_pattern_with_span(
+                    return EvaluationResult::denied_by_pack_pattern(
                         pack_id,
                         pattern_name,
                         reason,
                         pattern.explanation,
                         pattern.severity,
                         pattern.suggestions,
+                    );
+                }
+
+                if let Some(mapped_span) = mapped_span {
+                    return EvaluationResult::denied_by_pack_with_span(
+                        pack_id,
+                        reason,
+                        pattern.explanation,
                         original_command,
                         mapped_span,
                     );
                 }
 
-                return EvaluationResult::denied_by_pack_pattern(
-                    pack_id,
-                    pattern_name,
-                    reason,
-                    pattern.explanation,
-                    pattern.severity,
-                    pattern.suggestions,
-                );
+                return EvaluationResult::denied_by_pack(pack_id, reason, pattern.explanation);
             }
-
-            if let Some(mapped_span) = mapped_span {
-                return EvaluationResult::denied_by_pack_with_span(
-                    pack_id,
-                    reason,
-                    pattern.explanation,
-                    original_command,
-                    mapped_span,
-                );
+            crate::packs::PackCheckOutcome::Allowlisted { hit, layer, reason } => {
+                if first_allowlist_hit.is_none() {
+                    let pattern = hit.pattern;
+                    let span = hit.span_in_slice.map(|(start, end)| MatchSpan { start, end });
+                    let mapped_span = span
+                        .and_then(|span| map_span_with_offset(span, normalized_offset, original_len));
+                    let preview = mapped_span
+                        .as_ref()
+                        .map(|span| extract_match_preview(original_command, span))
+                        .or_else(|| {
+                            span.map(|span| extract_match_preview(command_for_packs, &span))
+                        });
+                    first_allowlist_hit = Some((
+                        PatternMatch {
+                            pack_id: Some(pack_id.clone()),
+                            pattern_name: pattern.name.map(str::to_string),
+                            severity: Some(pattern.severity),
+                            reason: pattern.reason.to_string(),
+                            source: MatchSource::Pack,
+                            matched_span: mapped_span,
+                            matched_text_preview: preview,
+                            explanation: pattern.explanation.map(str::to_string),
+                            suggestions: pattern.suggestions,
+                        },
+                        layer,
+                        reason,
+                    ));
+                }
+                // No deny; fall through to the control-plane payload check below.
             }
-
-            return EvaluationResult::denied_by_pack(pack_id, reason, pattern.explanation);
+            crate::packs::PackCheckOutcome::Indeterminate => {
+                return EvaluationResult::indeterminate_due_to_budget();
+            }
+            crate::packs::PackCheckOutcome::NoMatch => {}
         }
 
         if let Some(result) = evaluate_original_control_plane_payloads(
@@ -13219,12 +13208,6 @@ fn command_segment_ranges_in_dialect(
             (start, start + segment.len())
         })
         .collect()
-}
-
-fn span_is_inside_any_segment(span: MatchSpan, segment_ranges: &[(usize, usize)]) -> bool {
-    segment_ranges
-        .iter()
-        .any(|&(start, end)| span.start >= start && span.end <= end)
 }
 
 fn should_check_original_control_plane_payload(
