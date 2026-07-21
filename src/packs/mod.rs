@@ -5508,7 +5508,7 @@ mod check_with_allowlist_tests {
                     }
                 }
             }
-            let expected = expected.unwrap_or_else(|| match expected_first_allowlisted {
+            let expected = expected.unwrap_or(match expected_first_allowlisted {
                 Some(i) => RefOutcome::Allowlisted(i),
                 None => RefOutcome::NoMatch,
             });

@@ -14126,139 +14126,147 @@ fn evaluate_pack_destructive_patterns(
     let decoded_without_source_map = shell_dialect != crate::normalize::ShellDialect::Unknown
         && pattern_command != command_slice;
 
-    for pattern in &pack.destructive_patterns {
-        if pattern_filter.is_some_and(|include| !include(pattern.name)) {
-            continue;
-        }
-        if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH) {
-            return Some(EvaluationResult::indeterminate_due_to_budget());
-        }
+    let span_mode = if decoded_without_source_map {
+        crate::packs::SpanMode::NoSpanIsMatch
+    } else {
+        crate::packs::SpanMode::Find
+    };
+    // The per-pattern semantic branch gate only activates under a `Destructive`
+    // branch decision; every other decision (or non-git) scans normally.
+    let branch_gate = matches!(
+        branch_decision,
+        Some(crate::packs::core::git::BranchCommandDecision::Destructive)
+    )
+    .then_some(crate::packs::BranchGate::Semantic(
+        crate::packs::core::git::BranchCommandDecision::Destructive,
+    ));
 
-        let semantic_branch_match = matches!(
-            branch_decision,
-            Some(crate::packs::core::git::BranchCommandDecision::Destructive)
-        ) && pattern.name == Some("branch-force-delete");
-        if matches!(
-            branch_decision,
-            Some(crate::packs::core::git::BranchCommandDecision::Destructive)
-        ) && !semantic_branch_match
-        {
-            continue;
-        }
+    // The port scans in a slice-relative coordinate space. `ignored_ranges` arrive
+    // in the caller's `find_result + slice_offset` space, so translate them back
+    // into slice space and drop any range that falls outside the scanned slice
+    // (subtracting `slice_offset` from an out-of-range value would introduce a
+    // false overlap). Full-containment semantics are preserved: `span_in_slice`
+    // inside a translated range iff `span_in_slice + slice_offset` was inside the
+    // original range.
+    let slice_len = pattern_command.len();
+    let slice_ignored: Vec<(usize, usize)> = ignored_ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            if end <= slice_offset || start >= slice_offset + slice_len {
+                return None;
+            }
+            Some((start.saturating_sub(slice_offset), end - slice_offset))
+        })
+        .collect();
 
-        // Parser-only matches (for example a unique long-option abbreviation)
-        // deliberately carry no source span. A broad regex span can point at
-        // option data such as an earlier `--format -d`, which is worse than no
-        // span and would mislead explain/audit output.
-        let matched_span = if semantic_branch_match || decoded_without_source_map {
-            None
-        } else {
-            pattern
-                .regex
-                .find(pattern_command)
+    let outcome = pack.check_with_allowlist(
+        pattern_command,
+        pattern_filter,
+        span_mode,
+        &slice_ignored,
+        branch_gate,
+        deadline,
+        |name| allowlists.match_rule_at_path(pack_id, name, project_path),
+    );
+
+    match outcome {
+        crate::packs::PackCheckOutcome::Deny(hit) => {
+            let pattern = hit.pattern;
+            let reason = pattern.reason;
+            // Re-add `slice_offset` to translate the slice-relative span back into
+            // the caller's coordinate space before mapping it.
+            let mapped_span = hit
+                .span_in_slice
                 .map(|(start, end)| MatchSpan {
                     start: start + slice_offset,
                     end: end + slice_offset,
                 })
-        };
+                .and_then(|span| map_span_with_offset(span, normalized_offset, original_len));
 
-        if deadline_exceeded(deadline) {
-            return Some(EvaluationResult::indeterminate_due_to_budget());
-        }
-
-        let decoded_regex_match =
-            decoded_without_source_map && pattern.regex.is_match(pattern_command);
-        if !semantic_branch_match && !decoded_regex_match && matched_span.is_none() {
-            continue;
-        }
-
-        if matched_span
-            .as_ref()
-            .is_some_and(|span| span_is_inside_any_segment(*span, ignored_ranges))
-        {
-            continue;
-        }
-
-        let reason = pattern.reason;
-        let mapped_span = matched_span
-            .as_ref()
-            .and_then(|span| map_span_with_offset(*span, normalized_offset, original_len));
-        let preview = mapped_span
-            .as_ref()
-            .map(|span| extract_match_preview(original_command, span))
-            .or_else(|| {
-                matched_span.as_ref().map(|span| {
-                    let slice_span = MatchSpan {
-                        start: span.start.saturating_sub(slice_offset),
-                        end: span.end.saturating_sub(slice_offset),
-                    };
-                    extract_match_preview(command_slice, &slice_span)
-                })
-            });
-
-        if let Some(pattern_name) = pattern.name {
-            if let Some(hit) = allowlists.match_rule_at_path(pack_id, pattern_name, project_path) {
-                if first_allowlist_hit.is_none() {
-                    *first_allowlist_hit = Some((
-                        PatternMatch {
-                            pack_id: Some(pack_id.to_string()),
-                            pattern_name: Some(pattern_name.to_string()),
-                            severity: Some(pattern.severity),
-                            reason: reason.to_string(),
-                            source: MatchSource::Pack,
-                            matched_span: mapped_span,
-                            matched_text_preview: preview,
-                            explanation: pattern.explanation.map(str::to_string),
-                            suggestions: pattern.suggestions,
-                        },
-                        hit.layer,
-                        hit.entry.reason.clone(),
+            if let Some(pattern_name) = pattern.name {
+                if let Some(mapped_span) = mapped_span {
+                    return Some(EvaluationResult::denied_by_pack_pattern_with_span(
+                        pack_id,
+                        pattern_name,
+                        reason,
+                        pattern.explanation,
+                        pattern.severity,
+                        pattern.suggestions,
+                        original_command,
+                        mapped_span,
                     ));
                 }
-                continue;
-            }
-
-            if let Some(mapped_span) = mapped_span {
-                return Some(EvaluationResult::denied_by_pack_pattern_with_span(
+                return Some(EvaluationResult::denied_by_pack_pattern(
                     pack_id,
                     pattern_name,
                     reason,
                     pattern.explanation,
                     pattern.severity,
                     pattern.suggestions,
+                ));
+            }
+
+            if let Some(mapped_span) = mapped_span {
+                return Some(EvaluationResult::denied_by_pack_with_span(
+                    pack_id,
+                    reason,
+                    pattern.explanation,
                     original_command,
                     mapped_span,
                 ));
             }
 
-            return Some(EvaluationResult::denied_by_pack_pattern(
-                pack_id,
-                pattern_name,
-                reason,
-                pattern.explanation,
-                pattern.severity,
-                pattern.suggestions,
-            ));
-        }
-
-        if let Some(mapped_span) = mapped_span {
-            return Some(EvaluationResult::denied_by_pack_with_span(
+            Some(EvaluationResult::denied_by_pack(
                 pack_id,
                 reason,
                 pattern.explanation,
-                original_command,
-                mapped_span,
-            ));
+            ))
         }
-
-        return Some(EvaluationResult::denied_by_pack(
-            pack_id,
-            reason,
-            pattern.explanation,
-        ));
+        crate::packs::PackCheckOutcome::Allowlisted { hit, layer, reason } => {
+            if first_allowlist_hit.is_none() {
+                let pattern = hit.pattern;
+                let matched_span = hit.span_in_slice.map(|(start, end)| MatchSpan {
+                    start: start + slice_offset,
+                    end: end + slice_offset,
+                });
+                let mapped_span = matched_span
+                    .as_ref()
+                    .and_then(|span| map_span_with_offset(*span, normalized_offset, original_len));
+                let preview = mapped_span
+                    .as_ref()
+                    .map(|span| extract_match_preview(original_command, span))
+                    .or_else(|| {
+                        matched_span.as_ref().map(|span| {
+                            let slice_span = MatchSpan {
+                                start: span.start.saturating_sub(slice_offset),
+                                end: span.end.saturating_sub(slice_offset),
+                            };
+                            extract_match_preview(command_slice, &slice_span)
+                        })
+                    });
+                *first_allowlist_hit = Some((
+                    PatternMatch {
+                        pack_id: Some(pack_id.to_string()),
+                        pattern_name: pattern.name.map(str::to_string),
+                        severity: Some(pattern.severity),
+                        reason: pattern.reason.to_string(),
+                        source: MatchSource::Pack,
+                        matched_span: mapped_span,
+                        matched_text_preview: preview,
+                        explanation: pattern.explanation.map(str::to_string),
+                        suggestions: pattern.suggestions,
+                    },
+                    layer,
+                    reason,
+                ));
+            }
+            None
+        }
+        crate::packs::PackCheckOutcome::Indeterminate => {
+            Some(EvaluationResult::indeterminate_due_to_budget())
+        }
+        crate::packs::PackCheckOutcome::NoMatch => None,
     }
-
-    None
 }
 
 /// Evaluate a command with legacy pattern support using precompiled overrides.
