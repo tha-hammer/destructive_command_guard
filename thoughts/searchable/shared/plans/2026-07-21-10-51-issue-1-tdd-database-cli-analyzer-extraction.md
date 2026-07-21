@@ -1033,6 +1033,15 @@ timer/process noise. A missing/extra case, runner error, threshold violation, or
 Criterion pre-check decision mismatch blocks the PR. Criterion is a secondary
 in-process regression/smoke signal; it is not described as p99.
 
+Behavior-0 baseline recorded from commit
+`955e8353c8fde6cccbe88a747535c7ec987a74f1` at
+`target/perf/database-cli/955e835-pre-redis.json`: 19 cases, 500 samples each,
+zero runner errors, and worst process p99 54.928 ms (`redis_stdin`). The
+`database_cli` Criterion prechecks all passed; analyzer-connected cases measured
+approximately 94-149 µs, while the three characterized alias quick-reject allows
+measured approximately 10-19 µs. The pre-analyzer direct-profile command selected
+zero tests, as expected before `redis_analyzer` exists.
+
 After every PR, also run:
 
 ```bash
@@ -1685,10 +1694,10 @@ Review-resolution checklist:
 - [x] The provisional IN4 marker has been replaced with the exact merged Phase 2
       signature/outcomes and that plan update has been reviewed against the live
       implementation under the user's implementation greenlight.
-- [ ] Post-rebase exact-symbol, reverse-caller, and nested-dispatch audits are
+- [x] Post-rebase exact-symbol, reverse-caller, and nested-dispatch audits are
       current; no stale move/gate name remains.
-- [ ] Redis baseline tests and benchmarks are recorded on the rebased SHA.
-- [ ] The `database-cli` process suite and Criterion group are present before the
+- [x] Redis baseline tests and benchmarks are recorded on the rebased SHA.
+- [x] The `database-cli` process suite and Criterion group are present before the
       pre-Redis baseline is captured.
 - [x] Behavior-0 records the current alias gap as three expected allows without
       changing registry candidate metadata.
