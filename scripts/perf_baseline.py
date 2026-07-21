@@ -6,6 +6,34 @@ and records p50/p95/p99/mean/throughput with basic build metadata.
 
 Usage:
   ./scripts/perf_baseline.py --bin ./target/release/dcg --output perf/baselines/latest.json
+
+Database CLI comparisons canonicalize only the runner-created fixture root:
+
+>>> canonical_database_cli_command(
+...     "redis_file",
+...     "redis-cli --eval /tmp/dcg-database-cli-first/fixture/danger.lua",
+... )
+'redis-cli --eval {fixture}/danger.lua'
+>>> canonical_database_cli_command(
+...     "redis_file",
+...     "redis-cli --eval /tmp/dcg-database-cli-second/fixture/danger.lua",
+... )
+'redis-cli --eval {fixture}/danger.lua'
+>>> canonical_database_cli_command(
+...     "redis_file",
+...     "redis-cli --eval /tmp/not-the-runner-layout/danger.lua",
+... )
+'redis-cli --eval /tmp/not-the-runner-layout/danger.lua'
+>>> [
+...     canonical_database_cli_command(case_id, command)
+...     for case_id, command in [
+...         ("psql_file", "psql -f /tmp/run/fixture/danger.psql"),
+...         ("mysql_file", "mysql -e 'source /tmp/run/fixture/danger.mysql'"),
+...         ("mongo_file", "mongosh /tmp/run/fixture/danger.mongodb"),
+...         ("sqlite_file", "sqlite3 app.db '.read /tmp/run/fixture/danger.sqlite'"),
+...     ]
+... ]
+['psql -f {fixture}/danger.psql', "mysql -e 'source {fixture}/danger.mysql'", 'mongosh {fixture}/danger.mongodb', "sqlite3 app.db '.read {fixture}/danger.sqlite'"]
 """
 
 from __future__ import annotations
@@ -344,6 +372,31 @@ def load_baseline(path: str) -> Dict[str, Any]:
         return json.load(handle)
 
 
+_DATABASE_CLI_FILE_COMMAND_PARTS = {
+    "redis_file": ("redis-cli --eval ", "", "danger.lua"),
+    "psql_file": ("psql -f ", "", "danger.psql"),
+    "mysql_file": ("mysql -e 'source ", "'", "danger.mysql"),
+    "mongo_file": ("mongosh ", "", "danger.mongodb"),
+    "sqlite_file": ("sqlite3 app.db '.read ", "'", "danger.sqlite"),
+}
+
+
+def canonical_database_cli_command(case_id: str, command: str) -> str:
+    """Replace only a fixed database case's runner-created fixture root."""
+    parts = _DATABASE_CLI_FILE_COMMAND_PARTS.get(case_id)
+    if parts is None:
+        return command
+    prefix, suffix, filename = parts
+    if not command.startswith(prefix) or not command.endswith(suffix):
+        return command
+    end = len(command) - len(suffix) if suffix else len(command)
+    operand = command[len(prefix):end]
+    normalized_operand = operand.replace("\\", "/")
+    if not normalized_operand.endswith(f"/fixture/{filename}"):
+        return command
+    return f"{prefix}{{fixture}}/{filename}{suffix}"
+
+
 def compare_database_cli_baselines(
     baseline_path: str,
     current_path: str,
@@ -374,9 +427,20 @@ def compare_database_cli_baselines(
 
     rows = []
     for case_id in sorted(set(baseline_cases) & set(current_cases)):
-        for field in ["command", "expected_decision"]:
-            if baseline_cases[case_id].get(field) != current_cases[case_id].get(field):
-                errors.append(f"{case_id}: {field} differs")
+        baseline_command = canonical_database_cli_command(
+            case_id,
+            baseline_cases[case_id].get("command", ""),
+        )
+        current_command = canonical_database_cli_command(
+            case_id,
+            current_cases[case_id].get("command", ""),
+        )
+        if baseline_command != current_command:
+            errors.append(f"{case_id}: command differs")
+        if baseline_cases[case_id].get("expected_decision") != current_cases[case_id].get(
+            "expected_decision"
+        ):
+            errors.append(f"{case_id}: expected_decision differs")
         before = float(baseline_cases[case_id]["metrics"]["p99_ms"])
         after = float(current_cases[case_id]["metrics"]["p99_ms"])
         limit = max(before * 1.10, before + 0.50)
