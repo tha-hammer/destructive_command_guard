@@ -772,13 +772,12 @@ impl Pack {
             // Parser-only matches (a semantic branch decision, or a git syntax view
             // with no source map) deliberately carry no source span: a broad regex
             // span can point at unrelated option data, which is worse than no span.
-            let span_in_slice = if semantic_branch_match
-                || matches!(span_mode, SpanMode::NoSpanIsMatch)
-            {
-                None
-            } else {
-                pattern.regex.find(pattern_command)
-            };
+            let span_in_slice =
+                if semantic_branch_match || matches!(span_mode, SpanMode::NoSpanIsMatch) {
+                    None
+                } else {
+                    pattern.regex.find(pattern_command)
+                };
 
             if deadline_is_exceeded(deadline) {
                 return PackCheckOutcome::Indeterminate;
@@ -829,8 +828,7 @@ impl Pack {
 /// (mirrors the evaluator's `deadline_exceeded || remaining_below(PATTERN_MATCH)`).
 #[inline]
 fn pattern_scan_deadline_tripped(deadline: Option<&crate::perf::Deadline>) -> bool {
-    deadline
-        .is_some_and(|d| d.is_exceeded() || !d.has_budget_for(&crate::perf::PATTERN_MATCH))
+    deadline.is_some_and(|d| d.is_exceeded() || !d.has_budget_for(&crate::perf::PATTERN_MATCH))
 }
 
 /// True when the deadline is already exceeded (mirrors `deadline_exceeded`).
@@ -5204,8 +5202,15 @@ mod check_with_allowlist_tests {
     #[test]
     fn no_match_when_nothing_matches() {
         let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
-        let outcome =
-            pack.check_with_allowlist("zzz", None, SpanMode::Find, &[], None, None, deny_all_lookup);
+        let outcome = pack.check_with_allowlist(
+            "zzz",
+            None,
+            SpanMode::Find,
+            &[],
+            None,
+            None,
+            deny_all_lookup,
+        );
         assert!(matches!(outcome, PackCheckOutcome::NoMatch));
     }
 
@@ -5213,20 +5218,13 @@ mod check_with_allowlist_tests {
     fn allowlisted_when_every_named_match_is_allowlisted() {
         let pack = test_pack(vec![destructive_pattern!("alpha", r"alpha", "r")]);
         let entry = allow_entry("seeded reason");
-        let outcome = pack.check_with_allowlist(
-            "alpha",
-            None,
-            SpanMode::Find,
-            &[],
-            None,
-            None,
-            |_name| {
+        let outcome =
+            pack.check_with_allowlist("alpha", None, SpanMode::Find, &[], None, None, |_name| {
                 Some(AllowlistHit {
                     layer: AllowlistLayer::User,
                     entry: &entry,
                 })
-            },
-        );
+            });
         match outcome {
             PackCheckOutcome::Allowlisted { hit, layer, reason } => {
                 assert_eq!(hit.pattern.name, Some("alpha"));
@@ -5324,18 +5322,11 @@ mod check_with_allowlist_tests {
     fn unnamed_match_denies_without_consulting_the_allowlist() {
         let pack = test_pack(vec![destructive_pattern!(r"gamma", "r")]); // unnamed
         let calls = Cell::new(0u32);
-        let outcome = pack.check_with_allowlist(
-            "gamma",
-            None,
-            SpanMode::Find,
-            &[],
-            None,
-            None,
-            |_name| {
+        let outcome =
+            pack.check_with_allowlist("gamma", None, SpanMode::Find, &[], None, None, |_name| {
                 calls.set(calls.get() + 1);
                 None::<AllowlistHit<'static>>
-            },
-        );
+            });
         assert!(matches!(outcome, PackCheckOutcome::Deny(_)));
         assert_eq!(calls.get(), 0, "unnamed pattern must not be looked up");
     }

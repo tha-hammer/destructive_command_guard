@@ -13064,9 +13064,12 @@ fn evaluate_packs_with_allowlists_at_depth(
             crate::packs::PackCheckOutcome::Allowlisted { hit, layer, reason } => {
                 if first_allowlist_hit.is_none() {
                     let pattern = hit.pattern;
-                    let span = hit.span_in_slice.map(|(start, end)| MatchSpan { start, end });
-                    let mapped_span = span
-                        .and_then(|span| map_span_with_offset(span, normalized_offset, original_len));
+                    let span = hit
+                        .span_in_slice
+                        .map(|(start, end)| MatchSpan { start, end });
+                    let mapped_span = span.and_then(|span| {
+                        map_span_with_offset(span, normalized_offset, original_len)
+                    });
                     let preview = mapped_span
                         .as_ref()
                         .map(|span| extract_match_preview(original_command, span))

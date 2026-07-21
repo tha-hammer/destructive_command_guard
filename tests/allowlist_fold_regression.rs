@@ -225,7 +225,11 @@ fn expired_entry_does_not_suppress_the_match() {
 #[test]
 fn allowlist_override_reports_the_seeded_layer() {
     // Layer identity flows through unchanged: seed at User -> override.layer == User.
-    let eval = Eval::new(seed_allowlist("core.git", "reset-hard", AllowlistLayer::User));
+    let eval = Eval::new(seed_allowlist(
+        "core.git",
+        "reset-hard",
+        AllowlistLayer::User,
+    ));
     let result = eval.eval(RESET_HARD);
 
     assert_eq!(result.decision, EvaluationDecision::Allow);
