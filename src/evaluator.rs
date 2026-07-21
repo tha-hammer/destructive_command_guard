@@ -12304,20 +12304,40 @@ fn evaluate_indirect_payload_patterns(
         return Some(result);
     }
 
-    for pattern in &pack.destructive_patterns {
-        if pattern.name == Some(INDIRECT_INPUT_RULE) {
-            continue;
-        }
-        if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH) {
-            return Some(EvaluationResult::indeterminate_due_to_budget());
-        }
-        if !pattern.regex.is_match(payload) {
-            continue;
-        }
+    // Route the indirect-payload scan through the single pack entrypoint. The match
+    // is spanless (`is_match` against the payload, so `SpanMode::NoSpanIsMatch`), the
+    // `INDIRECT_INPUT_RULE` sentinel skip becomes the `pattern_filter`, and there are
+    // no segment ranges or branch gating here. Every indirect-eligible pack's
+    // destructive patterns are named (locked by
+    // `indirect_packs_have_only_named_destructive_patterns`), so the port's named path
+    // is byte-for-byte equivalent; the deny mapping still names an (unreachable)
+    // unnamed pattern "unnamed" to preserve the original constructor exactly.
+    let outcome = pack.check_with_allowlist(
+        payload,
+        Some(|name| name != Some(INDIRECT_INPUT_RULE)),
+        crate::packs::SpanMode::NoSpanIsMatch,
+        &[],
+        None,
+        deadline,
+        |name| allowlists.match_rule_at_path(pack_id, name, project_path),
+    );
 
-        let pattern_name = pattern.name.unwrap_or("unnamed");
-        if let Some(hit) = allowlists.match_rule_at_path(pack_id, pattern_name, project_path) {
+    match outcome {
+        crate::packs::PackCheckOutcome::Deny(hit) => {
+            let pattern = hit.pattern;
+            let pattern_name = pattern.name.unwrap_or("unnamed");
+            Some(EvaluationResult::denied_by_pack_pattern(
+                pack_id,
+                pattern_name,
+                pattern.reason,
+                pattern.explanation,
+                pattern.severity,
+                pattern.suggestions,
+            ))
+        }
+        crate::packs::PackCheckOutcome::Allowlisted { hit, layer, reason } => {
             if first_allowlist_hit.is_none() {
+                let pattern = hit.pattern;
                 *first_allowlist_hit = Some((
                     PatternMatch {
                         pack_id: Some(pack_id.to_string()),
@@ -12330,23 +12350,17 @@ fn evaluate_indirect_payload_patterns(
                         explanation: pattern.explanation.map(str::to_string),
                         suggestions: pattern.suggestions,
                     },
-                    hit.layer,
-                    hit.entry.reason.clone(),
+                    layer,
+                    reason,
                 ));
             }
-            continue;
+            None
         }
-
-        return Some(EvaluationResult::denied_by_pack_pattern(
-            pack_id,
-            pattern_name,
-            pattern.reason,
-            pattern.explanation,
-            pattern.severity,
-            pattern.suggestions,
-        ));
+        crate::packs::PackCheckOutcome::Indeterminate => {
+            Some(EvaluationResult::indeterminate_due_to_budget())
+        }
+        crate::packs::PackCheckOutcome::NoMatch => None,
     }
-    None
 }
 
 #[allow(clippy::too_many_lines)]

@@ -234,3 +234,79 @@ fn allowlist_override_reports_the_seeded_layer() {
         Some(AllowlistLayer::User)
     );
 }
+
+/// Invariant that keeps Behavior 4 (routing the indirect-payload loop through
+/// `Pack::check_with_allowlist`) byte-for-byte behavior-preserving.
+///
+/// The old indirect loop consulted the allowlist even for unnamed patterns (using
+/// the literal `"unnamed"`), whereas the port never looks up unnamed patterns.
+/// That divergence is unreachable only while every indirect-eligible pack's
+/// destructive patterns are named. This test locks that: if a future unnamed
+/// indirect pattern is added, this fails and flags the divergence before it can
+/// silently change behavior.
+#[test]
+fn indirect_packs_have_only_named_destructive_patterns() {
+    let indirect = [
+        "database.redis",
+        "database.postgresql",
+        "database.mysql",
+        "database.mongodb",
+        "database.sqlite",
+        "database.snowflake",
+    ];
+    for id in indirect {
+        let pack = REGISTRY.get(id).expect("indirect pack exists");
+        let unnamed: Vec<_> = pack
+            .destructive_patterns
+            .iter()
+            .filter(|p| p.name.is_none())
+            .map(|p| p.reason)
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "pack {id} has UNNAMED destructive patterns, which the indirect-payload \
+             port routing would treat differently: {unnamed:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavior 4: indirect-payload path fold coverage
+// ---------------------------------------------------------------------------
+
+// A database CLI fed a destructive statement via a heredoc payload
+// (`database.redis:flushall`). Exercises the indirect-payload fold.
+const REDIS_FLUSHALL_HEREDOC: &str = "redis-cli <<'EOF'\nFLUSHALL\nEOF";
+
+#[test]
+fn indirect_payload_denies_without_allowlist() {
+    let eval = Eval::new(LayeredAllowlist::default());
+    let result = eval.eval(REDIS_FLUSHALL_HEREDOC);
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("a deny must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(info.pattern_name.as_deref(), Some("flushall"));
+}
+
+#[test]
+fn indirect_payload_is_allowlisted_via_the_fold() {
+    // Seeding the matched rule must flip the indirect-payload deny to allow,
+    // reporting the seeded layer — the fold consulted across the seam.
+    let eval = Eval::new(seed_allowlist(
+        "database.redis",
+        "flushall",
+        AllowlistLayer::User,
+    ));
+    let result = eval.eval(REDIS_FLUSHALL_HEREDOC);
+    assert_eq!(result.decision, EvaluationDecision::Allow);
+    let over = result
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted indirect deny must carry an allowlist_override");
+    assert_eq!(over.layer, AllowlistLayer::User);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("flushall"));
+}
