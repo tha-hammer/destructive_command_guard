@@ -4,7 +4,8 @@
 //! checks without shell-hook overhead.
 
 use crate::config::Config;
-use crate::evaluator::{EvaluationDecision, evaluate_command};
+use crate::evaluator::EvaluationDecision;
+use crate::handler;
 use crate::packs::REGISTRY;
 use crate::scan::{
     ScanEvalContext, ScanFailOn, ScanFormat, ScanOptions, ScanRedactMode, ScanReport, scan_paths,
@@ -75,10 +76,107 @@ fn mcp_decision_contract(
     }
 }
 
+/// Output adapter that maps the shared handler's [`handler::HandlerOutcome`] to
+/// a [`CheckCommandResponse`] (Behavior 3). MCP has no wire framing, no stdout,
+/// no side effects; every render branch captures the same schema-stable
+/// projection.
+#[derive(Default)]
+struct McpOutputAdapter {
+    response: Option<CheckCommandResponse>,
+}
+
+impl McpOutputAdapter {
+    fn into_response(self) -> CheckCommandResponse {
+        self.response.unwrap_or(CheckCommandResponse {
+            allowed: true,
+            decision: String::new(),
+            mode: None,
+            skipped_due_to_budget: false,
+            reason: None,
+            rule_id: None,
+            pack_id: None,
+            pattern_name: None,
+            severity: None,
+            explanation: None,
+            matched_text_preview: None,
+            allowlist: None,
+        })
+    }
+
+    fn capture(outcome: &handler::HandlerOutcome) -> CheckCommandResponse {
+        let mode = outcome.effective_mode.map(|m| m.label().to_string());
+        let (allowed, decision) = mcp_decision_contract(outcome.decision, outcome.effective_mode);
+
+        let mut response = CheckCommandResponse {
+            allowed,
+            decision: decision.to_string(),
+            mode,
+            skipped_due_to_budget: outcome.skipped_due_to_budget,
+            reason: None,
+            rule_id: None,
+            pack_id: None,
+            pattern_name: None,
+            severity: None,
+            explanation: None,
+            matched_text_preview: None,
+            allowlist: None,
+        };
+
+        if let Some(override_) = outcome.allowlist_override.as_ref() {
+            response.allowlist = Some(AllowlistInfo {
+                layer: override_.layer.label().to_string(),
+                reason: override_.reason.clone(),
+            });
+        }
+
+        let match_info = outcome
+            .pattern_info
+            .as_ref()
+            .or_else(|| outcome.allowlist_override.as_ref().map(|o| &o.matched));
+
+        if let Some(info) = match_info {
+            response.reason = Some(info.reason.clone());
+            response.rule_id = DcgMcpServer::rule_id_from_match(
+                info.pack_id.as_deref(),
+                info.pattern_name.as_deref(),
+            );
+            response.pack_id.clone_from(&info.pack_id);
+            response.pattern_name.clone_from(&info.pattern_name);
+            response.severity = info.severity.map(|s| s.label().to_string());
+            response.explanation.clone_from(&info.explanation);
+            response
+                .matched_text_preview
+                .clone_from(&info.matched_text_preview);
+        }
+
+        response
+    }
+}
+
+impl handler::OutputAdapter for McpOutputAdapter {
+    fn render_deny(&mut self, outcome: &handler::HandlerOutcome) {
+        self.response = Some(Self::capture(outcome));
+    }
+    fn render_warn(&mut self, outcome: &handler::HandlerOutcome) {
+        self.response = Some(Self::capture(outcome));
+    }
+    fn render_indeterminate(&mut self, outcome: &handler::HandlerOutcome) {
+        self.response = Some(Self::capture(outcome));
+    }
+    fn render_allow(&mut self, outcome: &handler::HandlerOutcome) {
+        self.response = Some(Self::capture(outcome));
+    }
+}
+
 impl DcgMcpServer {
     #[must_use]
     pub fn new() -> Self {
-        let config = Config::load();
+        Self::from_config(Config::load())
+    }
+
+    /// Build a server from an explicit config (shared by `new` and tests).
+    #[must_use]
+    fn from_config(config: Config) -> Self {
         let scan_ctx = ScanEvalContext::from_config(&config);
         let server_info = InitializeResult {
             protocol_version: ProtocolVersion::V2025_11_25.into(),
@@ -194,58 +292,33 @@ impl DcgMcpServer {
     }
 
     fn check_command(&self, command: &str) -> CheckCommandResponse {
-        let result = evaluate_command(
+        // Behavior 3: route through the shared handler so MCP gains config-policy
+        // resolution + confidence (Decision #1, uniform routing). Stateless: no
+        // history writes, no allow-once issuance (history_sink / pending_store
+        // = None). The `CheckCommandResponse` schema is unchanged; some
+        // decision/mode *values* drift where policy/confidence now apply.
+        let input = handler::HandlerInput {
             command,
-            &self.config,
-            &self.scan_ctx.enabled_keywords,
-            &self.scan_ctx.compiled_overrides,
-            &self.scan_ctx.allowlists,
-        );
-
-        let mode = result.effective_mode.map(|m| m.label().to_string());
-        let (allowed, decision) = mcp_decision_contract(result.decision, result.effective_mode);
-
-        let mut response = CheckCommandResponse {
-            allowed,
-            decision: decision.to_string(),
-            mode,
-            skipped_due_to_budget: result.skipped_due_to_budget,
-            reason: None,
-            rule_id: None,
-            pack_id: None,
-            pattern_name: None,
-            severity: None,
-            explanation: None,
-            matched_text_preview: None,
-            allowlist: None,
+            hook_protocol: crate::hook::HookProtocol::ClaudeCompatible,
+            history_agent_type: "mcp",
+            cwd_path: None,
+            working_dir: "<mcp>",
+            enabled_keywords: &self.scan_ctx.enabled_keywords,
+            ordered_packs: &self.scan_ctx.ordered_packs,
+            keyword_index: self.scan_ctx.keyword_index.as_ref(),
+            compiled_overrides: &self.scan_ctx.compiled_overrides,
+            allowlists: &self.scan_ctx.allowlists,
+            heredoc_settings: &self.scan_ctx.heredoc_settings,
+            shell_dialect: crate::normalize::ShellDialect::Unknown,
+            deadline: None,
+            config: &self.config,
+            history_sink: None,
+            pending_store: None,
         };
 
-        if let Some(override_) = result.allowlist_override.as_ref() {
-            response.allowlist = Some(AllowlistInfo {
-                layer: override_.layer.label().to_string(),
-                reason: override_.reason.clone(),
-            });
-        }
-
-        let match_info = result
-            .pattern_info
-            .as_ref()
-            .or_else(|| result.allowlist_override.as_ref().map(|o| &o.matched));
-
-        if let Some(info) = match_info {
-            response.reason = Some(info.reason.clone());
-            response.rule_id =
-                Self::rule_id_from_match(info.pack_id.as_deref(), info.pattern_name.as_deref());
-            response.pack_id.clone_from(&info.pack_id);
-            response.pattern_name.clone_from(&info.pattern_name);
-            response.severity = info.severity.map(|s| s.label().to_string());
-            response.explanation.clone_from(&info.explanation);
-            response
-                .matched_text_preview
-                .clone_from(&info.matched_text_preview);
-        }
-
-        response
+        let mut adapter = McpOutputAdapter::default();
+        let _ = handler::handle_evaluation_request(input, &mut adapter);
+        adapter.into_response()
     }
 
     fn explain_pattern(rule_id: &str) -> Result<ExplainPatternResponse, CallToolError> {
@@ -451,6 +524,59 @@ mod tests {
             },
             findings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn check_command_applies_policy_downgrade_via_shared_handler() {
+        // A per-rule warn override loosens even the Critical `reset-hard` rule
+        // (the override is consulted before the Critical guard). Before Behavior
+        // 3, MCP called `evaluate_command`, which does not resolve policy, so it
+        // reported the command as blocked (allowed=false). Routing through the
+        // shared handler now applies the downgrade.
+        let mut config = Config::default();
+        config.policy.rules.insert(
+            "core.git:reset-hard".to_string(),
+            crate::config::PolicyMode::Warn,
+        );
+        let server = DcgMcpServer::from_config(config);
+
+        let response = server.check_command("git reset --hard");
+
+        assert!(
+            response.allowed,
+            "warn-downgraded command must be allowed by MCP (was blocked pre-routing)"
+        );
+        // The raw decision stays "deny" (a pattern matched); allowed=true conveys
+        // the policy downgrade — the `mcp_decision_contract` semantics.
+        assert_eq!(response.decision, "deny");
+        assert_eq!(response.mode.as_deref(), Some("warn"));
+        assert_eq!(response.rule_id.as_deref(), Some("core.git:reset-hard"));
+    }
+
+    #[test]
+    fn check_command_schema_is_stable() {
+        // Locks the `CheckCommandResponse` field names/types (Decision #1: schema
+        // stays byte-stable through the routing change). Uses an explicit default
+        // config for determinism.
+        let server = DcgMcpServer::from_config(Config::default());
+        let response = server.check_command("rm -rf /");
+        let json = serde_json::to_string_pretty(&response).expect("serialize response");
+        insta::assert_snapshot!(json, @r###"
+        {
+          "allowed": false,
+          "decision": "deny",
+          "mode": "deny",
+          "skipped_due_to_budget": false,
+          "reason": "rm -rf on root or home paths is EXTREMELY DANGEROUS. This command will NOT be executed. Ask the user to run it manually if truly needed.",
+          "rule_id": "core.filesystem:rm-rf-root-home",
+          "pack_id": "core.filesystem",
+          "pattern_name": "rm-rf-root-home",
+          "severity": "critical",
+          "explanation": null,
+          "matched_text_preview": "-rf",
+          "allowlist": null
+        }
+        "###);
     }
 
     #[test]
