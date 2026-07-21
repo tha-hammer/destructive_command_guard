@@ -1042,6 +1042,20 @@ approximately 94-149 µs, while the three characterized alias quick-reject allow
 measured approximately 10-19 µs. The pre-analyzer direct-profile command selected
 zero tests, as expected before `redis_analyzer` exists.
 
+PR A local validation completed from harness commit `3ba459f` after the Redis
+extraction commits. The canonicalized 19-case comparison at
+`target/perf/database-cli/3ba459f-pr-a-comparison.md` passed every threshold;
+`valkey_inline` measured 9.266 ms p99 against a 9.692 ms limit and
+`mariadb_inline` measured 14.249 ms against a 17.635 ms limit. The Redis direct
+analyzer diagnostic measured 149 ns/iteration inline, 68 ns file, and 11 ns
+stdin. The `database_cli` Criterion decision prechecks, `full_pipeline` heredoc
+benchmark, full Rust test suite, regression corpus, clippy, format, Linux
+all-target check, and 356-case e2e suite passed. The local
+`x86_64-pc-windows-gnu` check was not run because this sandbox lacks both the
+pinned nightly target and MinGW cross toolchain; the user explicitly deferred
+that local check to the existing CI cross-compilation gate. The Windows gate
+below remains required and unchanged.
+
 After every PR, also run:
 
 ```bash
@@ -1701,11 +1715,11 @@ Review-resolution checklist:
       pre-Redis baseline is captured.
 - [x] Behavior-0 records the current alias gap as three expected allows without
       changing registry candidate metadata.
-- [ ] Redis closure characterization is green before refactoring and proven
+- [x] Redis closure characterization is green before refactoring and proven
       red-at-seam.
 - [x] Agent Mail whole-file reservation is active and peer cluster owners were
       notified.
-- [ ] The PR changes only the analyzer cluster named by that PR.
+- [x] The PR changes only the analyzer cluster named by that PR.
 - [x] Plan review is complete; no production code preceded approval.
 
 ## References
