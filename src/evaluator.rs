@@ -15,6 +15,9 @@
 //! 6. **Command normalization** - Strip absolute paths from git/rm binaries
 //! 7. **Pack registry** - Check enabled packs (safe patterns first, then destructive)
 //!
+//! Tool-specific CLI grammar belongs under the owning pack. The evaluator only
+//! consumes facts exposed through the shared `AnalyzeArgs` port.
+//!
 //! # Example
 //!
 //! ```ignore
@@ -54,9 +57,10 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
-use crate::packs::database::file_path_may_read_stdin;
+use crate::packs::database::{file_path_may_read_stdin, redis_analyzer::RedisCliAnalyzer};
 use crate::packs::{
-    PatternSuggestion, REGISTRY, pack_aware_quick_reject, pack_aware_quick_reject_with_normalized,
+    AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
+    pack_aware_quick_reject_with_normalized,
 };
 use crate::pending_exceptions::AllowOnceStore;
 use crate::perf::Deadline;
@@ -7597,7 +7601,7 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
     let (executable, args) = command_tokens(command)?;
     match executable.as_str() {
         "redis-cli" | "valkey-cli" | "keydb-cli"
-            if analyze_redis_cli_args(&args).reads_stdin_as_code =>
+            if RedisCliAnalyzer.analyze_args(&args).reads_stdin_as_code =>
         {
             Some("database.redis")
         }
@@ -7691,225 +7695,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct RedisCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-}
-
-fn analyze_redis_cli_args(args: &[String]) -> RedisCliAnalysis<'_> {
-    const VALUE_OPTIONS: &[&str] = &[
-        "-h",
-        "-p",
-        "-t",
-        "-s",
-        "-a",
-        "-u",
-        "-r",
-        "-i",
-        "-n",
-        "-d",
-        "-D",
-        "-X",
-        "--user",
-        "--pass",
-        "--sni",
-        "--cacert",
-        "--cacertdir",
-        "--cert",
-        "--key",
-        "--tls-ciphers",
-        "--tls-ciphersuites",
-        "--show-pushes",
-        "--pipe-timeout",
-        "--pattern",
-        "--quoted-pattern",
-        "--memkeys-samples",
-        "--keystats-samples",
-        "--cursor",
-        "--top",
-        "--count",
-    ];
-    const FLAG_OPTIONS: &[&str] = &[
-        "-2",
-        "-3",
-        "-c",
-        "-e",
-        "-4",
-        "-6",
-        "--tls",
-        "--insecure",
-        "--raw",
-        "--no-raw",
-        "--quoted-input",
-        "--csv",
-        "--json",
-        "--quoted-json",
-        "--verbose",
-        "--no-auth-warning",
-    ];
-    const NON_REPL_FLAGS: &[&str] = &[
-        "--scan",
-        "--bigkeys",
-        "--memkeys",
-        "--keystats",
-        "--hotkeys",
-        "--stat",
-        "--latency",
-        "--latency-history",
-        "--latency-dist",
-        "--replica",
-        "--ldb",
-        "--ldb-sync-mode",
-    ];
-    const NON_REPL_VALUE_OPTIONS: &[&str] = &[
-        "--lru-test",
-        "--rdb",
-        "--functions-rdb",
-        "--intrinsic-latency",
-    ];
-
-    let mut index = 0usize;
-    let mut analysis = RedisCliAnalysis::default();
-    let mut positional_is_command = true;
-    let mut non_repl_mode = false;
-    let mut stdin_argument_mode = false;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            if positional_is_command {
-                if stdin_argument_mode {
-                    analysis
-                        .code_values
-                        .extend(args[index + 1..].iter().map(String::as_str));
-                } else if let Some(command) = args.get(index + 1) {
-                    analysis.code_values.push(command);
-                }
-            }
-            return analysis;
-        }
-        if matches!(arg.as_str(), "--help" | "--version") {
-            return RedisCliAnalysis::default();
-        }
-        if arg == "--pipe" {
-            analysis.reads_stdin_as_code = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if arg == "-x" {
-            // `-x` appends stdin as the final argument of an argv-supplied
-            // command (for example, `SET key <value>`). The bytes are data,
-            // not a second Redis command stream.
-            index += 1;
-            continue;
-        }
-        if arg == "-X" {
-            analysis.reads_stdin_as_code = true;
-            stdin_argument_mode = true;
-            if args.get(index + 1).is_none() {
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if arg == "--askpass" {
-            // Authentication consumes one password from stdin. If no argv
-            // command follows, the normal end-of-parse REPL rule below still
-            // protects the remaining stream; with a command, stdin is data.
-            index += 1;
-            continue;
-        }
-        if arg == "--eval" {
-            // The script path can be /dev/stdin, a process substitution, or a
-            // symlink to fd 0. A pipeline feeding --eval therefore cannot be
-            // proven irrelevant from argv alone.
-            non_repl_mode = true;
-            positional_is_command = false;
-            let Some(script) = args.get(index + 1) else {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            };
-            analysis.file_values.push(script);
-            analysis.reads_stdin_as_code |= file_path_may_read_stdin(script);
-            index += 2;
-            continue;
-        }
-        if arg == "--cluster" {
-            non_repl_mode = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if NON_REPL_VALUE_OPTIONS.contains(&arg.as_str()) {
-            non_repl_mode = true;
-            positional_is_command = false;
-            if args.get(index + 1).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if NON_REPL_FLAGS.contains(&arg.as_str()) {
-            non_repl_mode = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if VALUE_OPTIONS.contains(&arg.as_str()) {
-            if args.get(index + 1).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if FLAG_OPTIONS.contains(&arg.as_str()) {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            // Unknown/future options may consume one or more operands. Treat
-            // every remaining token as a potential code-bearing argument and
-            // keep stdin protected instead of guessing an arity.
-            analysis.reads_stdin_as_code = true;
-            analysis
-                .code_values
-                .extend(args[index..].iter().map(String::as_str));
-            return analysis;
-        }
-        if positional_is_command {
-            if stdin_argument_mode {
-                analysis
-                    .code_values
-                    .extend(args[index..].iter().map(String::as_str));
-            } else {
-                analysis.code_values.push(arg);
-                if arg.eq_ignore_ascii_case("EVAL") {
-                    if let Some(script) = args.get(index + 1) {
-                        analysis.code_values.push(script);
-                    }
-                } else if arg.eq_ignore_ascii_case("FUNCTION")
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|subcommand| subcommand.eq_ignore_ascii_case("LOAD"))
-                {
-                    if let Some(library) = args.get(index + 2) {
-                        analysis.code_values.push(library);
-                    }
-                }
-            }
-        }
-        return analysis;
-    }
-    if !non_repl_mode && !stdin_argument_mode {
-        analysis.reads_stdin_as_code = true;
-    }
-    analysis
 }
 
 #[derive(Debug, Default)]
@@ -10576,7 +10361,8 @@ fn env_split_string_assignment(
 
 fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'static str, &'a str)> {
     match executable {
-        "redis-cli" | "valkey-cli" | "keydb-cli" => analyze_redis_cli_args(args)
+        "redis-cli" | "valkey-cli" | "keydb-cli" => RedisCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.redis", value))
@@ -10612,7 +10398,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
 
 fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'static str, &'a str)> {
     match executable {
-        "redis-cli" | "valkey-cli" | "keydb-cli" => analyze_redis_cli_args(args)
+        "redis-cli" | "valkey-cli" | "keydb-cli" => RedisCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.redis", value))
@@ -15691,55 +15478,6 @@ mod tests {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(!analyze_sqlite_cli_args(&args).reads_stdin_as_code);
         }
-    }
-
-    #[test]
-    fn redis_cli_option_arities_cannot_hide_commands_or_pipe_mode() {
-        for (option, value) in [
-            ("-t", "1"),
-            ("--tls-ciphers", "DEFAULT"),
-            ("--tls-ciphersuites", "DEFAULT"),
-            ("--show-pushes", "no"),
-            ("--keystats-samples", "5"),
-            ("--cursor", "0"),
-            ("--top", "10"),
-            ("--count", "100"),
-        ] {
-            let direct = [option, value, "FLUSHALL"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_redis_cli_args(&direct);
-            assert!(!analysis.reads_stdin_as_code);
-            assert_eq!(analysis.code_values, ["FLUSHALL"]);
-
-            let piped = [option, value, "--pipe"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(analyze_redis_cli_args(&piped).reads_stdin_as_code);
-        }
-
-        for (option, value) in [
-            ("--lru-test", "10"),
-            ("--rdb", "dump.rdb"),
-            ("--functions-rdb", "functions.rdb"),
-            ("--intrinsic-latency", "1"),
-        ] {
-            let args = [option, value, "--pipe"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(analyze_redis_cli_args(&args).reads_stdin_as_code);
-        }
-
-        let unknown = ["--future-option", "VALUE", "__DCG_SUB_0__"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let analysis = analyze_redis_cli_args(&unknown);
-        assert!(analysis.reads_stdin_as_code);
-        assert!(analysis.code_values.contains(&"__DCG_SUB_0__"));
     }
 
     #[test]

@@ -60,10 +60,6 @@ use std::sync::{LazyLock, OnceLock};
 pub type PackId = String;
 
 /// Port for pack-owned command-line analyzers that borrow facts from argv.
-#[allow(
-    dead_code,
-    reason = "production consumers are rewired in Redis Behavior A3"
-)]
 pub(crate) trait AnalyzeArgs {
     type Analysis<'args>
     where

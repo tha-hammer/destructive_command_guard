@@ -13,10 +13,6 @@ pub mod mongodb;
 pub mod mysql;
 pub mod postgresql;
 pub mod redis;
-#[allow(
-    dead_code,
-    reason = "production consumers are rewired in Redis Behavior A3"
-)]
 pub(crate) mod redis_analyzer;
 pub mod snowflake;
 pub mod sqlite;
