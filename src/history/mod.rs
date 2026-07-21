@@ -35,7 +35,10 @@
 //! })?;
 //! ```
 
+mod graduation_counter;
 mod schema;
+
+pub use graduation_counter::GraduationCounter;
 
 use crate::config::{HistoryConfig, HistoryRedactionMode};
 use crate::logging::{RedactionConfig, RedactionMode};
