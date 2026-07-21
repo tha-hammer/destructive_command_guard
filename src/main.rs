@@ -959,7 +959,8 @@ mod tests {
 
     #[test]
     fn indeterminate_reason_uses_configured_budget_and_stage() {
-        let reason = format_indeterminate_reason("pre_evaluation", Duration::from_millis(1_500));
+        let reason =
+            handler::format_indeterminate_reason("pre_evaluation", Duration::from_millis(1_500));
         assert!(reason.contains("within 1500ms"), "reason: {reason}");
         assert!(reason.contains("stage: pre_evaluation"), "reason: {reason}");
         assert!(
@@ -1110,7 +1111,7 @@ mod tests {
 
         #[test]
         fn build_history_entry_uses_detected_agent_key() {
-            let entry = build_history_entry(
+            let entry = handler::build_history_entry(
                 Agent::CodexCli.config_key(),
                 "git status",
                 "/tmp/project",
@@ -1401,7 +1402,7 @@ mod tests {
             );
 
             // Step 2: Normalize command
-            let normalized = normalize_command(command);
+            let normalized = destructive_command_guard::normalize::normalize_command(command);
 
             // Step 3: Check against pack registry (should block)
             let result = REGISTRY.check_command(&normalized, &enabled_packs);
@@ -1433,7 +1434,7 @@ mod tests {
                 "docker ps should NOT be quick-rejected"
             );
 
-            let normalized = normalize_command(command);
+            let normalized = destructive_command_guard::normalize::normalize_command(command);
             let result = REGISTRY.check_command(&normalized, &enabled_packs);
 
             assert!(
