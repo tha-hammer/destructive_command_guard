@@ -7852,6 +7852,17 @@ fn sqlite_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
         .collect()
 }
 
+#[cfg(test)]
+pub(crate) fn characterize_sqlite_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool, bool) {
+    let analysis = analyze_sqlite_cli_args(args);
+    (
+        analysis.code_values,
+        analysis.file_values,
+        analysis.reads_stdin_as_code,
+        analysis.has_unverified_file_source,
+    )
+}
+
 fn is_literal_pipeline_passthrough(command: &str) -> bool {
     command_tokens(command).is_some_and(|(executable, args)| executable == "cat" && args.is_empty())
 }
@@ -10028,6 +10039,23 @@ fn evaluator_nested_reference_path(
         return Err(dynamic_error.stable_reason().to_owned());
     }
     Ok(PathBuf::from(path))
+}
+
+#[cfg(test)]
+pub(crate) fn characterize_sqlite_nested_references(
+    payload: &str,
+) -> Result<Vec<(String, bool)>, String> {
+    database_nested_file_references("database.sqlite", payload, false).map(|references| {
+        references
+            .into_iter()
+            .map(|reference| {
+                (
+                    reference.path.to_string_lossy().into_owned(),
+                    reference.relative_to_parent,
+                )
+            })
+            .collect()
+    })
 }
 
 fn psql_payload_has_runtime_interpolation(payload: &str) -> bool {
@@ -14387,66 +14415,6 @@ mod tests {
             .is_allowed(),
             "safe raw Redis protocol should remain allowed"
         );
-    }
-
-    #[test]
-    fn sqlite_cli_option_arities_cannot_hide_stdin_or_code_arguments() {
-        for option in [
-            "-cmd",
-            "--escape",
-            "-heap",
-            "--init",
-            "-maxsize",
-            "--mmap",
-            "-newline",
-            "--nonce",
-            "-nullvalue",
-            "--separator",
-            "-vfs",
-        ] {
-            let stdin_args = [option, "VALUE", "app.db"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(
-                analyze_sqlite_cli_args(&stdin_args).reads_stdin_as_code,
-                "one-value option must not turn its value into SQL: {option}"
-            );
-
-            let direct_args = [option, "VALUE", "app.db", "DROP TABLE users;"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_sqlite_cli_args(&direct_args);
-            assert!(!analysis.reads_stdin_as_code, "direct SQL suppresses stdin");
-            assert!(
-                analysis.code_values.contains(&"DROP TABLE users;"),
-                "direct SQL must remain a code slot after {option}"
-            );
-        }
-
-        for option in ["-lookaside", "--pagecache"] {
-            let args = [option, "1024", "32", "app.db", "DROP TABLE users;"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_sqlite_cli_args(&args);
-            assert!(!analysis.reads_stdin_as_code);
-            assert!(analysis.code_values.contains(&"DROP TABLE users;"));
-        }
-
-        let unknown = ["--future-option", "VALUE", "app.db", "__DCG_SUB_0__"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let analysis = analyze_sqlite_cli_args(&unknown);
-        assert!(analysis.reads_stdin_as_code);
-        assert!(analysis.code_values.contains(&"__DCG_SUB_0__"));
-
-        for args in [["-A", "archive.db"], ["--version", "app.db"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_sqlite_cli_args(&args).reads_stdin_as_code);
-        }
     }
 
     #[test]

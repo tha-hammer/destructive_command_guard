@@ -27,6 +27,8 @@ pub mod redis;
 pub(crate) mod redis_analyzer;
 pub mod snowflake;
 pub mod sqlite;
+#[cfg(test)]
+pub(crate) mod sqlite_analyzer;
 pub mod supabase;
 
 pub(crate) fn file_path_may_read_stdin(path: &str) -> bool {

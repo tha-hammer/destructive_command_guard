@@ -831,3 +831,126 @@ fn mongo_destructive_parent_match_precedes_a_dynamic_load() {
     assert_eq!(info.pattern_name.as_deref(), Some("drop-collection"));
     assert_eq!(info.source, MatchSource::Pack);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR E: SQLite analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sqlite_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create SQLite closure fixture directory");
+    std::fs::write(temp.path().join("root.sqlite"), ".read child.sqlite\n")
+        .expect("write SQLite root fixture");
+    std::fs::write(temp.path().join("child.sqlite"), "DROP TABLE users;\n")
+        .expect("write destructive SQLite child fixture");
+
+    let command = "sqlite3 -init root.sqlite app.db 'SELECT 1;'";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-read analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested SQLite denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.sqlite",
+        "drop-table",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested SQLite match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-table"));
+}
+
+fn assert_sqlite_unverified_result(result: &EvaluationResult, detail: &str) {
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified SQLite input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        format!(
+            "A protected REPL receives indirect input that dcg cannot statically verify: {detail}."
+        )
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn sqlite_missing_inline_read_keeps_its_exact_public_fail_closed_reason() {
+    let result = Eval::new(LayeredAllowlist::default()).eval("sqlite3 app.db '.read'");
+    assert_sqlite_unverified_result(
+        &result,
+        "an executable database include has no file operand",
+    );
+}
+
+#[test]
+fn sqlite_dynamic_read_in_resolved_file_keeps_its_exact_public_fail_closed_reason() {
+    let temp = tempfile::tempdir().expect("create SQLite dynamic-read fixture directory");
+    std::fs::write(temp.path().join("root.sqlite"), ".read $SQLITE_FILE\n")
+        .expect("write dynamic SQLite root fixture");
+
+    let result = Eval::new(LayeredAllowlist::default())
+        .eval_at_path("sqlite3 -init root.sqlite app.db 'SELECT 1;'", temp.path());
+    assert_sqlite_unverified_result(
+        &result,
+        "an executable database.sqlite include uses a dynamic file path",
+    );
+}
+
+#[test]
+fn sqlite_destructive_parent_match_precedes_a_dynamic_read() {
+    let temp = tempfile::tempdir().expect("create SQLite precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.sqlite"),
+        "DROP TABLE users;\n.read $SQLITE_FILE\n",
+    )
+    .expect("write destructive SQLite parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.sqlite",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(
+        "sqlite3 -init parent.sqlite app.db 'SELECT 1;'",
+        temp.path(),
+    );
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive SQLite parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+    assert_eq!(info.source, MatchSource::Pack);
+}
