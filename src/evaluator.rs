@@ -7903,17 +7903,6 @@ fn analyze_mongo_cli_args(args: &[String]) -> MongoCliAnalysis<'_> {
     analysis
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_mongo_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool, bool) {
-    let analysis = analyze_mongo_cli_args(args);
-    (
-        analysis.code_values,
-        analysis.file_values,
-        analysis.reads_stdin_as_code,
-        analysis.has_unverified_file_source,
-    )
-}
-
 fn looks_like_javascript_file(value: &str) -> bool {
     Path::new(value).extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("js")
@@ -10502,23 +10491,6 @@ fn database_nested_file_references(
         _ => {}
     }
     Ok(references)
-}
-
-#[cfg(test)]
-pub(crate) fn characterize_mongo_nested_references(
-    payload: &str,
-) -> Result<Vec<(String, bool)>, String> {
-    database_nested_file_references("database.mongodb", payload, false).map(|references| {
-        references
-            .into_iter()
-            .map(|reference| {
-                (
-                    reference.path.to_string_lossy().into_owned(),
-                    reference.relative_to_parent,
-                )
-            })
-            .collect()
-    })
 }
 
 fn evaluator_nested_reference_path(

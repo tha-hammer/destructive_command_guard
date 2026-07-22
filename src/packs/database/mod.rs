@@ -10,7 +10,10 @@
 //! - `Supabase` (`supabase db`, `supabase migration`, `supabase projects`)
 
 pub mod mongodb;
-#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "production consumers are rewired in MongoDB PR D refactor"
+)]
 pub(crate) mod mongodb_analyzer;
 pub mod mysql;
 pub(crate) mod mysql_analyzer;
