@@ -594,3 +594,12 @@ fn psql_nested_include_failures_keep_their_exact_public_reasons() {
         "a psql include follows \\cd, so its effective directory cannot be proven statically",
     );
 }
+
+#[test]
+fn psql_generic_dynamic_path_error_precedes_changed_directory_error() {
+    assert_psql_unverified_reason(
+        "psql -X -c '\\cd migrations
+\\i $(echo child.psql)'",
+        "an executable database.postgresql include uses a dynamic file path",
+    );
+}
