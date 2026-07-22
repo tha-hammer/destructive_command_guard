@@ -7,6 +7,12 @@ and records p50/p95/p99/mean/throughput with basic build metadata.
 Usage:
   ./scripts/perf_baseline.py --bin ./target/release/dcg --output perf/baselines/latest.json
 
+Paired database comparison:
+  ./scripts/perf_baseline.py --suite database-cli \
+    --paired-baseline-bin ./dcg-before --bin ./dcg-after \
+    --paired-baseline-output perf/before.json --output perf/after.json \
+    --comparison-report perf/comparison.md
+
 Database CLI comparisons canonicalize only the runner-created fixture root:
 
 >>> canonical_database_cli_command(
@@ -42,6 +48,7 @@ import argparse
 import json
 import os
 import platform
+import random
 from pathlib import Path
 import statistics
 import subprocess
@@ -143,6 +150,24 @@ def percentile(sorted_values: List[float], pct: float) -> float:
     return sorted_values[idx]
 
 
+def summarize_timings(
+    timings: List[float],
+    max_rss_kb: Optional[int],
+) -> Dict[str, Any]:
+    timings_sorted = sorted(timings)
+    mean_ms = sum(timings_sorted) / len(timings_sorted)
+    throughput = 1000.0 / mean_ms if mean_ms > 0 else 0.0
+    return {
+        "p50_ms": statistics.median(timings_sorted),
+        "p95_ms": percentile(timings_sorted, 95),
+        "p99_ms": percentile(timings_sorted, 99),
+        "mean_ms": mean_ms,
+        "throughput_per_s": throughput,
+        "sample_count": len(timings_sorted),
+        "max_rss_kb": max_rss_kb,
+    }
+
+
 def run_case(
     bin_path: str,
     command: str,
@@ -156,25 +181,50 @@ def run_case(
         run_one(bin_path, command, env, cwd)
 
     timings = [run_one(bin_path, command, env, cwd) for _ in range(runs)]
-    timings_sorted = sorted(timings)
-
-    mean_ms = sum(timings_sorted) / len(timings_sorted)
-    throughput = 1000.0 / mean_ms if mean_ms > 0 else 0.0
-
     # Measure max RSS (single measurement after warmup)
     max_rss_kb = None
     if measure_rss:
         max_rss_kb = measure_max_rss_kb(bin_path, command, env, cwd)
 
-    return {
-        "p50_ms": statistics.median(timings_sorted),
-        "p95_ms": percentile(timings_sorted, 95),
-        "p99_ms": percentile(timings_sorted, 99),
-        "mean_ms": mean_ms,
-        "throughput_per_s": throughput,
-        "sample_count": len(timings_sorted),
-        "max_rss_kb": max_rss_kb,
-    }
+    return summarize_timings(timings, max_rss_kb)
+
+
+def run_paired_case(
+    baseline_bin: str,
+    current_bin: str,
+    command: str,
+    env: Optional[Dict[str, str]],
+    warmup: int,
+    runs: int,
+    rng: random.Random,
+    cwd: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Measure two binaries in randomized, adjacent invocation pairs."""
+    for _ in range(warmup):
+        order = [baseline_bin, current_bin]
+        if rng.getrandbits(1):
+            order.reverse()
+        for bin_path in order:
+            run_one(bin_path, command, env, cwd)
+
+    baseline_timings: List[float] = []
+    current_timings: List[float] = []
+    for _ in range(runs):
+        order = [
+            (baseline_bin, baseline_timings),
+            (current_bin, current_timings),
+        ]
+        if rng.getrandbits(1):
+            order.reverse()
+        for bin_path, samples in order:
+            samples.append(run_one(bin_path, command, env, cwd))
+
+    baseline_rss = measure_max_rss_kb(baseline_bin, command, env, cwd)
+    current_rss = measure_max_rss_kb(current_bin, command, env, cwd)
+    return (
+        summarize_timings(baseline_timings, baseline_rss),
+        summarize_timings(current_timings, current_rss),
+    )
 
 
 def capture_version_output(bin_path: str) -> str:
@@ -475,6 +525,172 @@ def compare_database_cli_baselines(
     return 1 if errors else 0
 
 
+def build_perf_payload(
+    bin_path: str,
+    version_output: str,
+    git_sha: Optional[str],
+    paired_with: str,
+    rustc_output: str,
+    rustc_host: Optional[str],
+    warmup: int,
+    runs: int,
+    pair_seed: int,
+    results: List[Dict[str, Any]],
+    errors: List[str],
+) -> Dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "binary": {
+            "path": bin_path,
+            "version_output": version_output,
+            "git_sha": git_sha,
+            "paired_with": paired_with,
+        },
+        "rustc": {
+            "version_output": rustc_output,
+            "host": rustc_host,
+        },
+        "host": {
+            "os": platform.system(),
+            "release": platform.release(),
+            "arch": platform.machine(),
+        },
+        "method": {
+            "mode": "paired-process",
+            "suite": "database-cli",
+            "warmup": warmup,
+            "runs": runs,
+            "timer": "perf_counter_ns",
+            "rss_method": "/usr/bin/time -v",
+            "pair_seed": pair_seed,
+            "notes": (
+                "Randomized adjacent baseline/current invocation pairs in one fixture session. "
+                "max_rss_kb measured separately via /usr/bin/time -v."
+            ),
+        },
+        "cases": results,
+        "errors": errors,
+    }
+
+
+def write_json_payload(path: str, payload: Dict[str, Any]) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def run_paired_database_cli(args: argparse.Namespace) -> int:
+    baseline_bin = os.path.abspath(args.paired_baseline_bin)
+    current_bin = os.path.abspath(args.bin)
+    for label, bin_path in [("baseline", baseline_bin), ("current", current_bin)]:
+        if not os.path.isfile(bin_path):
+            print(f"error: {label} binary not found: {bin_path}", file=sys.stderr)
+            return 1
+
+    rustc_output, rustc_host = capture_rustc_version()
+    baseline_results: List[Dict[str, Any]] = []
+    current_results: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    rng = random.Random(args.pair_seed)
+    base_env = dict(os.environ)
+
+    with tempfile.TemporaryDirectory(prefix="dcg-database-cli-paired-") as temp_root:
+        root = Path(temp_root)
+        suite_env = prepare_database_cli_fixture(root)
+        cases = build_database_cli_cases(root / "fixture")
+        for case in cases:
+            env = base_env.copy()
+            env.update(suite_env)
+            env.update(case.get("env", {}))
+            try:
+                for bin_path in [baseline_bin, current_bin]:
+                    verify_decision(
+                        bin_path,
+                        case["command"],
+                        env,
+                        temp_root,
+                        case["expected_decision"],
+                    )
+                baseline_metrics, current_metrics = run_paired_case(
+                    baseline_bin,
+                    current_bin,
+                    case["command"],
+                    env,
+                    args.warmup,
+                    args.runs,
+                    rng,
+                    temp_root,
+                )
+                baseline_trace = None
+                current_trace = None
+                if not args.skip_trace:
+                    baseline_trace = capture_trace(
+                        baseline_bin,
+                        case["command"],
+                        env,
+                        temp_root,
+                    )
+                    current_trace = capture_trace(
+                        current_bin,
+                        case["command"],
+                        env,
+                        temp_root,
+                    )
+                common = {
+                    "id": case["id"],
+                    "description": case["description"],
+                    "command": case["command"],
+                    "env": case.get("env", {}),
+                    "expected_decision": case["expected_decision"],
+                }
+                baseline_results.append(
+                    {**common, "metrics": baseline_metrics, "trace": baseline_trace}
+                )
+                current_results.append(
+                    {**common, "metrics": current_metrics, "trace": current_trace}
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{case['id']}: {exc}")
+
+    baseline_payload = build_perf_payload(
+        baseline_bin,
+        capture_version_output(baseline_bin),
+        args.paired_baseline_label,
+        current_bin,
+        rustc_output,
+        rustc_host,
+        args.warmup,
+        args.runs,
+        args.pair_seed,
+        baseline_results,
+        errors,
+    )
+    current_payload = build_perf_payload(
+        current_bin,
+        capture_version_output(current_bin),
+        capture_git_sha(),
+        baseline_bin,
+        rustc_output,
+        rustc_host,
+        args.warmup,
+        args.runs,
+        args.pair_seed,
+        current_results,
+        errors,
+    )
+    write_json_payload(args.paired_baseline_output, baseline_payload)
+    write_json_payload(args.output, current_payload)
+    return compare_database_cli_baselines(
+        args.paired_baseline_output,
+        args.output,
+        args.comparison_report,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate dcg perf baseline JSON")
     parser.add_argument("--bin", default="./target/release/dcg", help="Path to dcg binary")
@@ -491,11 +707,40 @@ def main() -> int:
     parser.add_argument("--compare-to", help="Pre-change database-cli baseline JSON")
     parser.add_argument("--current", help="Post-change database-cli baseline JSON")
     parser.add_argument("--comparison-report", help="Write comparison Markdown here")
+    parser.add_argument(
+        "--paired-baseline-bin",
+        help="Measure this baseline binary adjacent to --bin in randomized pairs",
+    )
+    parser.add_argument(
+        "--paired-baseline-output",
+        help="Write the paired baseline JSON artifact here",
+    )
+    parser.add_argument(
+        "--paired-baseline-label",
+        help="Source revision label stored in the paired baseline artifact",
+    )
+    parser.add_argument(
+        "--pair-seed",
+        type=int,
+        default=20260722,
+        help="Deterministic randomized pair-order seed",
+    )
     args = parser.parse_args()
 
-    comparison_args = [args.compare_to, args.current, args.comparison_report]
-    if any(comparison_args):
-        if not all(comparison_args):
+    if args.paired_baseline_bin:
+        if args.compare_to or args.current:
+            parser.error("paired mode cannot be combined with --compare-to or --current")
+        if args.suite != "database-cli":
+            parser.error("paired mode requires --suite database-cli")
+        if not args.output or not args.paired_baseline_output or not args.comparison_report:
+            parser.error(
+                "paired mode requires --output, --paired-baseline-output, and --comparison-report"
+            )
+        return run_paired_database_cli(args)
+
+    comparison_args = [args.compare_to, args.current]
+    if any(comparison_args) or args.comparison_report:
+        if not all(comparison_args) or not args.comparison_report:
             parser.error("--compare-to, --current, and --comparison-report are required together")
         return compare_database_cli_baselines(
             args.compare_to,
