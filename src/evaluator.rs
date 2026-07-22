@@ -57,7 +57,10 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
-use crate::packs::database::{file_path_may_read_stdin, redis_analyzer::RedisCliAnalyzer};
+use crate::packs::database::{
+    CommandFileOperand, DatabaseMetaDialect, command_file_operand,
+    database_backslash_meta_fragments, file_path_may_read_stdin, redis_analyzer::RedisCliAnalyzer,
+};
 use crate::packs::{
     AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
     pack_aware_quick_reject_with_normalized,
@@ -7873,21 +7876,6 @@ fn analyze_psql_args(args: &[String]) -> PsqlCliAnalysis<'_> {
     analysis
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_psql_cli_args(
-    args: &[String],
-) -> (Vec<&str>, Vec<&str>, bool, bool, bool, bool) {
-    let analysis = analyze_psql_args(args);
-    (
-        analysis.code_values,
-        analysis.file_values,
-        analysis.reads_stdin_as_code,
-        analysis.has_unverified_file_source,
-        analysis.no_psqlrc,
-        analysis.skips_startup_files,
-    )
-}
-
 fn psql_code_file_references(command: &str) -> Vec<CommandFileOperand<'_>> {
     command
         .lines()
@@ -7895,39 +7883,6 @@ fn psql_code_file_references(command: &str) -> Vec<CommandFileOperand<'_>> {
             command_file_operand(line, &["\\i", "\\ir", "\\include", "\\include_relative"])
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandFileOperand<'a> {
-    Path(&'a str),
-    Missing,
-}
-
-fn command_file_operand<'a>(line: &'a str, commands: &[&str]) -> Option<CommandFileOperand<'a>> {
-    let trimmed = line.trim_start();
-    let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let command = &trimmed[..command_end];
-    if !commands.contains(&command) {
-        return None;
-    }
-
-    let remainder = trimmed[command_end..].trim();
-    if remainder.is_empty() {
-        return Some(CommandFileOperand::Missing);
-    }
-    let operand = match remainder.as_bytes().first().copied() {
-        Some(quote @ (b'\'' | b'"')) => remainder[1..]
-            .find(char::from(quote))
-            .map(|end| &remainder[1..=end]),
-        _ => remainder
-            .find(char::is_whitespace)
-            .map_or(Some(remainder), |end| Some(&remainder[..end])),
-    };
-    Some(
-        operand
-            .filter(|value| !value.is_empty())
-            .map_or(CommandFileOperand::Missing, CommandFileOperand::Path),
-    )
 }
 
 #[derive(Debug, Default)]
@@ -10972,23 +10927,6 @@ fn database_nested_file_references(
     Ok(references)
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_psql_nested_references(
-    payload: &str,
-) -> Result<Vec<(String, bool)>, String> {
-    database_nested_file_references("database.postgresql", payload, false).map(|references| {
-        references
-            .into_iter()
-            .map(|reference| {
-                (
-                    reference.path.to_string_lossy().into_owned(),
-                    reference.relative_to_parent,
-                )
-            })
-            .collect()
-    })
-}
-
 fn database_include_operand(
     pack_id: &str,
     operand: CommandFileOperand<'_>,
@@ -11124,91 +11062,6 @@ fn database_shell_commands(pack_id: &str, payload: &str) -> Result<Vec<String>, 
         }
     }
     Ok(commands)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DatabaseMetaDialect {
-    PostgreSql,
-    MySql,
-}
-
-fn database_backslash_meta_fragments(payload: &str, dialect: DatabaseMetaDialect) -> Vec<&str> {
-    let bytes = payload.as_bytes();
-    let mut fragments = Vec::new();
-    let mut index = 0usize;
-    let mut quote = None;
-    let mut quote_backslash_escapes = false;
-    let mut block_comment = false;
-    while index < bytes.len() {
-        if block_comment {
-            if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                block_comment = false;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if let Some(active_quote) = quote {
-            if quote_backslash_escapes && bytes[index] == b'\\' {
-                let Some(next) = payload[index + 1..].chars().next() else {
-                    index = bytes.len();
-                    continue;
-                };
-                index += 1 + next.len_utf8();
-                continue;
-            }
-            if bytes[index] == active_quote {
-                if bytes.get(index + 1) == Some(&active_quote) {
-                    index += 2;
-                } else {
-                    quote = None;
-                    index += 1;
-                }
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index] == b'-' && bytes.get(index + 1) == Some(&b'-') {
-            index = sql_line_comment_end(payload, index + 2);
-            continue;
-        }
-        if dialect == DatabaseMetaDialect::MySql && bytes[index] == b'#' {
-            index = sql_line_comment_end(payload, index + 1);
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            block_comment = true;
-            index += 2;
-            continue;
-        }
-        if matches!(bytes[index], b'\'' | b'"')
-            || (dialect == DatabaseMetaDialect::MySql && bytes[index] == b'`')
-        {
-            quote = Some(bytes[index]);
-            let postgres_escape_string = dialect == DatabaseMetaDialect::PostgreSql
-                && bytes[index] == b'\''
-                && index > 0
-                && matches!(bytes[index - 1], b'e' | b'E')
-                && (index == 1
-                    || !bytes[index - 2].is_ascii_alphanumeric() && bytes[index - 2] != b'_');
-            quote_backslash_escapes =
-                dialect == DatabaseMetaDialect::MySql || postgres_escape_string;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'\\' {
-            let end = payload[index..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| index + offset);
-            fragments.push(payload[index..end].trim_start());
-            index += 1;
-            continue;
-        }
-        index += 1;
-    }
-    fragments
 }
 
 fn psql_shell_meta_command(line: &str) -> Result<Option<String>, String> {
