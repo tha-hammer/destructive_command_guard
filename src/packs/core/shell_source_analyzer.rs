@@ -586,4 +586,140 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn executable_sources_collect_static_eval_and_pipeline_shell_source_in_order() {
+        let command = "eval 'printf ok'; echo 'rm -r ./tree' | sh";
+        let CoreShellAnalysis::Facts(facts) = ShellSourceAnalyzer.collect_executable_sources(
+            command,
+            ShellDialect::Posix,
+            4096,
+            false,
+        ) else {
+            panic!("expected eval and pipeline source facts");
+        };
+        let [CoreShellFact::Source(eval), CoreShellFact::Source(pipeline)] = facts.as_slice()
+        else {
+            panic!("expected two ordered verified sources: {facts:?}");
+        };
+
+        assert_eq!(eval.source, "printf ok");
+        assert_eq!(
+            eval.context,
+            "POSIX eval executes an embedded shell command"
+        );
+        assert_eq!(&command[eval.origin.clone()], "eval 'printf ok'");
+        assert_eq!(pipeline.source, "rm -r ./tree");
+        assert_eq!(
+            pipeline.context,
+            "POSIX shell executes source received from a pipeline"
+        );
+        assert!(matches!(eval.source, Cow::Owned(_)));
+        assert!(matches!(pipeline.source, Cow::Owned(_)));
+    }
+
+    #[test]
+    fn executable_sources_fail_closed_for_dynamic_eval_and_unmodeled_producers() {
+        for (command, reason) in [
+            (
+                "eval \"r${X} -r ./tree\"",
+                "POSIX eval receives source that dcg cannot statically verify",
+            ),
+            (
+                "cat payload.sh | dash",
+                "POSIX shell reads executable pipeline source from a file that dcg cannot verify without a race",
+            ),
+            (
+                "echo \"$DCG_SOURCE\" | sh",
+                "POSIX shell receives executable pipeline source that dcg cannot statically verify",
+            ),
+            (
+                "echo safe | bash -o",
+                "POSIX shell pipeline mode cannot be statically verified",
+            ),
+        ] {
+            let CoreShellAnalysis::Facts(facts) = ShellSourceAnalyzer.collect_executable_sources(
+                command,
+                ShellDialect::Posix,
+                4096,
+                false,
+            ) else {
+                panic!("expected an executable-source diagnostic for {command:?}");
+            };
+            let [CoreShellFact::Unverified(diagnostic)] = facts.as_slice() else {
+                panic!("expected exactly one diagnostic for {command:?}: {facts:?}");
+            };
+            assert_eq!(diagnostic.origin, AnalyzerOrigin::CoreExecutableSource);
+            assert_eq!(diagnostic.reason, reason);
+            assert!(diagnostic.source_span.is_some());
+        }
+    }
+
+    #[test]
+    fn pipeline_shell_modes_preserve_code_data_and_exit_distinctions() {
+        for command in [
+            "echo 'rm -r ./tree' | cat",
+            "echo 'rm -r ./tree' | sh -c 'cat'",
+            "echo 'rm -r ./tree' | sh script.sh",
+            "echo 'rm -r ./tree' | bash --help",
+            "echo 'rm -r ./tree' | zsh --version",
+            "echo 'rm -r ./tree' | sh < script.sh",
+        ] {
+            assert_eq!(
+                ShellSourceAnalyzer.collect_executable_sources(
+                    command,
+                    ShellDialect::Posix,
+                    4096,
+                    false,
+                ),
+                CoreShellAnalysis::NotApplicable,
+                "pipeline bytes are data or overridden for {command:?}"
+            );
+        }
+
+        for command in [
+            "echo 'rm -r ./tree' | sh",
+            "echo 'rm -r ./tree' | bash -s worker",
+            "echo 'rm -r ./tree' | dash -",
+        ] {
+            assert!(matches!(
+                ShellSourceAnalyzer.collect_executable_sources(
+                    command,
+                    ShellDialect::Posix,
+                    4096,
+                    false,
+                ),
+                CoreShellAnalysis::Facts(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn executable_sources_enforce_payload_and_fact_bounds() {
+        let CoreShellAnalysis::Facts(facts) = ShellSourceAnalyzer.collect_executable_sources(
+            "eval '12345'",
+            ShellDialect::Posix,
+            4,
+            false,
+        ) else {
+            panic!("expected a payload-bound diagnostic");
+        };
+        let [CoreShellFact::Unverified(diagnostic)] = facts.as_slice() else {
+            panic!("expected exactly one bounded diagnostic");
+        };
+        assert_eq!(
+            diagnostic.reason,
+            "executable text source exceeds dcg's bounded static-analysis limit"
+        );
+
+        assert_eq!(
+            ShellSourceAnalyzer.collect_executable_sources(
+                "eval 'printf safe'",
+                ShellDialect::PowerShell,
+                4096,
+                false,
+            ),
+            CoreShellAnalysis::NotApplicable
+        );
+    }
 }
