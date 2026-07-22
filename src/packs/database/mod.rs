@@ -166,6 +166,7 @@ fn database_line_comment_end(payload: &str, start: usize) -> usize {
 pub(crate) struct NestedReference<'payload> {
     pub(crate) path: &'payload str,
     pub(crate) relative_to_parent: bool,
+    pub(crate) deferred_error: Option<NestedReferenceScanError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

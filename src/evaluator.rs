@@ -58,8 +58,10 @@ use crate::normalize::{
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
 use crate::packs::database::{
-    CommandFileOperand, DatabaseMetaDialect, command_file_operand,
-    database_backslash_meta_fragments, file_path_may_read_stdin, redis_analyzer::RedisCliAnalyzer,
+    CommandFileOperand, DatabaseMetaDialect, NestedReferenceScanError, command_file_operand,
+    database_backslash_meta_fragments, file_path_may_read_stdin,
+    psql_analyzer::{self, PsqlCliAnalyzer},
+    redis_analyzer::RedisCliAnalyzer,
 };
 use crate::packs::{
     AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
@@ -7608,7 +7610,9 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
         {
             Some("database.redis")
         }
-        "psql" if analyze_psql_args(&args).reads_stdin_as_code => Some("database.postgresql"),
+        "psql" if PsqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
+            Some("database.postgresql")
+        }
         "mysql" | "mariadb" if analyze_mysql_cli_args(&args).reads_stdin_as_code => {
             Some("database.mysql")
         }
@@ -7698,191 +7702,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct PsqlCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-    no_psqlrc: bool,
-    skips_startup_files: bool,
-}
-
-fn analyze_psql_args(args: &[String]) -> PsqlCliAnalysis<'_> {
-    const LONG_VALUE_OPTIONS: &[&str] = &[
-        "command",
-        "dbname",
-        "file",
-        "set",
-        "variable",
-        "log-file",
-        "output",
-        "field-separator",
-        "pset",
-        "record-separator",
-        "table-attr",
-        "host",
-        "port",
-        "username",
-    ];
-    const LONG_FLAG_OPTIONS: &[&str] = &[
-        "no-psqlrc",
-        "single-transaction",
-        "echo-all",
-        "echo-errors",
-        "echo-queries",
-        "echo-hidden",
-        "no-readline",
-        "quiet",
-        "single-step",
-        "single-line",
-        "no-align",
-        "csv",
-        "html",
-        "tuples-only",
-        "expanded",
-        "field-separator-zero",
-        "record-separator-zero",
-        "no-password",
-        "password",
-    ];
-    const SHORT_VALUE_OPTIONS: &[char] = &[
-        'c', 'd', 'f', 'v', 'L', 'o', 'F', 'P', 'R', 'T', 'h', 'p', 'U',
-    ];
-    const SHORT_FLAG_OPTIONS: &[char] = &[
-        'X', '1', 'a', 'b', 'e', 'E', 'n', 'q', 's', 'S', 'A', 'H', 't', 'x', 'z', '0', 'w', 'W',
-    ];
-
-    let mut analysis = PsqlCliAnalysis::default();
-    let mut has_command = false;
-    let mut has_file = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            index += 1;
-            continue;
-        }
-
-        if matches!(
-            arg.as_str(),
-            "-V" | "--version" | "-?" | "--help" | "-l" | "--list"
-        ) || arg.starts_with("--help=")
-        {
-            analysis.skips_startup_files = true;
-            return analysis;
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if LONG_VALUE_OPTIONS.contains(&name) {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                match name {
-                    "command" => {
-                        has_command = true;
-                        analysis.code_values.push(value);
-                    }
-                    "file" => {
-                        has_file = true;
-                        analysis.file_values.push(value);
-                    }
-                    _ => {}
-                }
-                index += 1;
-                continue;
-            }
-            if LONG_FLAG_OPTIONS.contains(&name) && attached.is_none() {
-                analysis.no_psqlrc |= name == "no-psqlrc";
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if SHORT_VALUE_OPTIONS.contains(&option) {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                match option {
-                    'c' => {
-                        has_command = true;
-                        analysis.code_values.push(value);
-                    }
-                    'f' => {
-                        has_file = true;
-                        analysis.file_values.push(value);
-                    }
-                    _ => {}
-                }
-                index += 1;
-                continue;
-            }
-            if short.chars().all(|flag| SHORT_FLAG_OPTIONS.contains(&flag)) {
-                analysis.no_psqlrc |= short.contains('X');
-                index += 1;
-                continue;
-            }
-        }
-
-        // Unknown/future option arity is ambiguous. It might consume a token
-        // that looks like -c/-f, so never infer that stdin is disabled.
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    for &command in &analysis.code_values {
-        for include in psql_code_file_references(command) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = (!has_command && !has_file)
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn psql_code_file_references(command: &str) -> Vec<CommandFileOperand<'_>> {
-    command
-        .lines()
-        .filter_map(|line| {
-            command_file_operand(line, &["\\i", "\\ir", "\\include", "\\include_relative"])
-        })
-        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -10007,7 +9826,7 @@ fn command_argument_payloads(
                 .is_some_and(|analysis| analysis.local_only),
         });
     }
-    let psql_analysis = (executable == "psql").then(|| analyze_psql_args(&args));
+    let psql_analysis = (executable == "psql").then(|| PsqlCliAnalyzer.analyze_args(&args));
     if psql_analysis
         .as_ref()
         .is_some_and(|analysis| !analysis.no_psqlrc && !analysis.skips_startup_files)
@@ -10337,7 +10156,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.redis", value))
             .collect(),
-        "psql" => analyze_psql_args(args)
+        "psql" => PsqlCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.postgresql", value))
@@ -10374,7 +10194,8 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.redis", value))
             .collect(),
-        "psql" => analyze_psql_args(args)
+        "psql" => PsqlCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.postgresql", value))
@@ -10405,7 +10226,11 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
 
 fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
     match executable {
-        "psql" => analyze_psql_args(args).has_unverified_file_source,
+        "psql" => {
+            PsqlCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
         "mysql" | "mariadb" => analyze_mysql_cli_args(args).has_unverified_file_source,
         "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
         "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
@@ -10828,37 +10653,20 @@ fn database_nested_file_references(
     let mut references = Vec::new();
     match pack_id {
         "database.postgresql" => {
-            let mut changed_directory = false;
-            for trimmed in
-                database_backslash_meta_fragments(payload, DatabaseMetaDialect::PostgreSql)
-            {
-                if command_file_operand(trimmed, &["\\cd"]).is_some() {
-                    changed_directory = true;
-                    continue;
+            let scanned = psql_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicPostgresqlPath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
-                let candidates = [
-                    ("\\ir", true),
-                    ("\\include_relative", true),
-                    ("\\i", false),
-                    ("\\include", false),
-                ];
-                for (command, relative_to_parent) in candidates {
-                    let Some(operand) = command_file_operand(trimmed, &[command]) else {
-                        continue;
-                    };
-                    let path = database_include_operand(pack_id, operand)?;
-                    if changed_directory && path.is_relative() {
-                        return Err(
-                            "a psql include follows \\cd, so its effective directory cannot be proven statically"
-                                .to_string(),
-                        );
-                    }
-                    references.push(NestedDatabaseFile {
-                        path,
-                        relative_to_parent,
-                    });
-                    break;
-                }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.mysql" => {
@@ -10867,8 +10675,17 @@ fn database_nested_file_references(
             );
             for statement in statements {
                 if let Some(operand) = command_file_operand(statement, &["source", "\\."]) {
+                    let CommandFileOperand::Path(path) = operand else {
+                        return Err(NestedReferenceScanError::MissingOperand
+                            .stable_reason()
+                            .to_owned());
+                    };
+                    let path = path.trim().trim_matches(['\'', '"']);
                     references.push(NestedDatabaseFile {
-                        path: database_include_operand(pack_id, operand)?,
+                        path: evaluator_nested_reference_path(
+                            path,
+                            NestedReferenceScanError::DynamicMysqlPath,
+                        )?,
                         relative_to_parent: false,
                     });
                 }
@@ -10890,8 +10707,17 @@ fn database_nested_file_references(
         "database.sqlite" => {
             for line in payload.lines() {
                 if let Some(operand) = command_file_operand(line, &[".rea", ".read"]) {
+                    let CommandFileOperand::Path(path) = operand else {
+                        return Err(NestedReferenceScanError::MissingOperand
+                            .stable_reason()
+                            .to_owned());
+                    };
+                    let path = path.trim().trim_matches(['\'', '"']);
                     references.push(NestedDatabaseFile {
-                        path: database_include_operand(pack_id, operand)?,
+                        path: evaluator_nested_reference_path(
+                            path,
+                            NestedReferenceScanError::DynamicSqlitePath,
+                        )?,
                         relative_to_parent: false,
                     });
                 }
@@ -10927,21 +10753,12 @@ fn database_nested_file_references(
     Ok(references)
 }
 
-fn database_include_operand(
-    pack_id: &str,
-    operand: CommandFileOperand<'_>,
+fn evaluator_nested_reference_path(
+    path: &str,
+    dynamic_error: NestedReferenceScanError,
 ) -> Result<PathBuf, String> {
-    let CommandFileOperand::Path(path) = operand else {
-        return Err("an executable database include has no file operand".to_string());
-    };
-    let path = path.trim().trim_matches(['\'', '"']);
-    let dynamic = path.is_empty()
-        || contains_dynamic_shell_output(path)
-        || (pack_id == "database.postgresql" && path.contains(':'));
-    if dynamic {
-        return Err(format!(
-            "an executable {pack_id} include uses a dynamic file path"
-        ));
+    if path.is_empty() || contains_dynamic_shell_output(path) {
+        return Err(dynamic_error.stable_reason().to_owned());
     }
     Ok(PathBuf::from(path))
 }
@@ -15997,13 +15814,6 @@ mod tests {
 
     #[test]
     fn database_client_option_boundaries_preserve_real_stdin_semantics() {
-        for args in [vec!["-d", "-c", "app"], vec!["--", "-c", "ignored"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(
-                analyze_psql_args(&args).reads_stdin_as_code,
-                "psql option values and -- operands must not masquerade as -c"
-            );
-        }
         for args in [vec!["-D", "-e", "app"], vec!["--", "-e", "ignored"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -16020,10 +15830,6 @@ mod tests {
             "mongosh option values must not masquerade as --eval"
         );
 
-        for args in [vec!["--version"], vec!["--help"], vec!["--list"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_psql_args(&args).reads_stdin_as_code);
-        }
         for args in [vec!["--version"], vec!["--help"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(!analyze_mysql_cli_args(&args).reads_stdin_as_code);

@@ -242,6 +242,7 @@ All four resolver-time scanners use one pack-owned result contract:
 pub(crate) struct NestedReference<'payload> {
     pub(crate) path: &'payload str,
     pub(crate) relative_to_parent: bool,
+    pub(crate) deferred_error: Option<NestedReferenceScanError>,
 }
 
 pub(crate) enum NestedReferenceScanError {
@@ -264,7 +265,14 @@ pub(crate) type NestedReferenceScan<'payload> =
 The enum variants are typed classification failures, not evaluator decisions.
 Their `stable_reason()` strings are pinned by tests to the pre-extraction text,
 including missing operands, dynamic per-pack paths, psql includes after `\cd`,
-and non-static MongoDB `load()` calls. Scanners trim and validate
+and non-static MongoDB `load()` calls. `deferred_error` is normally `None`.
+The psql scanner sets it to `PsqlIncludeAfterChangedDirectory` for a relative
+include following `\cd` instead of short-circuiting. The evaluator first runs
+its generic `contains_dynamic_shell_output` validation and only applies the
+deferred scanner error if that generic check did not already fail. This preserves
+the pre-extraction precedence where a shell-dynamic path following `\cd` reports
+`DynamicPostgresqlPath`, while a static relative path reports
+`PsqlIncludeAfterChangedDirectory`. Scanners trim and validate
 database-language syntax while borrowing the payload. The evaluator mapper keeps
 the existing generic `contains_dynamic_shell_output` check; if it rejects a
 returned path, it selects the matching typed per-pack dynamic-path variant rather
@@ -275,7 +283,7 @@ the stable reason into `stdin-unverified`. This explicitly splits the current
 the pack, while generic shell-expression validation and path ownership remain in
 the evaluator. Analyzer-time consumers may project this richer scan down to file
 facts plus `has_unverified_file_source`; resolver-time callers must retain
-`relative_to_parent` and the typed error.
+`relative_to_parent`, the deferred typed error, and immediate typed errors.
 
 ## System Map, Flows, and Boundary Contracts
 
@@ -467,7 +475,8 @@ SqliteCliAnalysis  = code_values:{ BorrowedArg } , file_values:{ BorrowedArg } ,
                      reads_stdin_as_code:Boolean , has_unverified_file_source:Boolean ;
 
 CommandFileOperand = ( "Path" , BorrowedText ) | "Missing" ;
-NestedReference    = path:BorrowedText , relative_to_parent:Boolean ;
+NestedReference    = path:BorrowedText , relative_to_parent:Boolean ,
+                     deferred_error:[ NestedReferenceScanError ] ;
 NestedReferenceScanError = "MissingOperand"
                          | "DynamicPostgresqlPath"
                          | "PsqlIncludeAfterChangedDirectory"
@@ -581,14 +590,16 @@ C5 = governs IN6_ParseCommandFileOperand
 C6 = governs IN3_ScanNestedReferences
      requires  one already-resolved payload in the owning database language
      ensures   psql recognizes \\i/\\ir/\\include/\\include_relative with relative semantics
-     ensures   psql tracks a preceding \\cd and returns PsqlIncludeAfterChangedDirectory
-               when a later relative path cannot be proven
+     ensures   psql tracks a preceding \\cd and records PsqlIncludeAfterChangedDirectory
+               as a deferred error when a later relative path cannot be proven
      ensures   MySQL/MariaDB recognizes source and \\. statements
      ensures   MySQL scans both semicolon-delimited statements and quote/comment-aware
                backslash fragments
      ensures   MongoDB recognizes only static quoted load() paths and marks dynamic syntax unverified
      ensures   SQLite recognizes .rea/.read operands
      ensures   every success returns a borrowed path and relative_to_parent
+     ensures   evaluator-owned generic shell-dynamic validation runs before a returned
+               deferred_error, preserving dynamic-path precedence after psql \\cd
      ensures   every scanner failure returns a typed variant whose stable_reason is byte-for-byte
                equal to the current fail-closed detail
      ensures   evaluator generic shell-dynamic validation selects the corresponding typed
@@ -1055,6 +1066,17 @@ all-target check, and 356-case e2e suite passed. The local
 pinned nightly target and MinGW cross toolchain; the user explicitly deferred
 that local check to the existing CI cross-compilation gate. The Windows gate
 below remains required and unchanged.
+
+PR B contract refinement approved after characterization commit `0d8c5b5`:
+the original nested-reference contract could not preserve the existing ordering
+when one psql include was both shell-dynamic and a relative include following
+`\cd`. The pre-extraction evaluator reports the PostgreSQL dynamic-path reason
+because generic shell validation runs before the changed-directory check. The
+reviewed refinement adds `NestedReference::deferred_error`; the pack scanner
+records `PsqlIncludeAfterChangedDirectory`, the evaluator-owned generic check
+still runs first, and the deferred typed error is applied only on fallthrough.
+This closes the review gap without copying shell grammar into the pack or
+changing either observable reason.
 
 After every PR, also run:
 

@@ -227,12 +227,11 @@ pub(crate) fn scan_nested_references(payload: &str) -> NestedReferenceScan<'_> {
             if path.is_empty() || path.contains(':') {
                 return Err(NestedReferenceScanError::DynamicPostgresqlPath);
             }
-            if changed_directory && Path::new(path).is_relative() {
-                return Err(NestedReferenceScanError::PsqlIncludeAfterChangedDirectory);
-            }
             references.push(NestedReference {
                 path,
                 relative_to_parent,
+                deferred_error: (changed_directory && Path::new(path).is_relative())
+                    .then_some(NestedReferenceScanError::PsqlIncludeAfterChangedDirectory),
             });
             break;
         }
@@ -242,7 +241,7 @@ pub(crate) fn scan_nested_references(payload: &str) -> NestedReferenceScan<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PsqlCliAnalyzer, scan_nested_references};
+    use super::{NestedReferenceScanError, PsqlCliAnalyzer, scan_nested_references};
     use crate::packs::AnalyzeArgs;
 
     type Analysis = (Vec<String>, Vec<String>, bool, bool, bool, bool);
@@ -272,12 +271,23 @@ mod tests {
         )
     }
 
-    fn scan(payload: &str) -> Result<Vec<(String, bool)>, String> {
+    type Reference = (String, bool, Option<&'static str>);
+
+    fn scan(payload: &str) -> Result<Vec<Reference>, String> {
         scan_nested_references(payload)
             .map(|references| {
                 references
                     .into_iter()
-                    .map(|reference| (reference.path.to_owned(), reference.relative_to_parent))
+                    .map(|reference| {
+                        (
+                            reference.path.to_owned(),
+                            reference.relative_to_parent,
+                            reference
+                                .deferred_error
+                                .as_ref()
+                                .map(NestedReferenceScanError::stable_reason),
+                        )
+                    })
                     .collect()
             })
             .map_err(|error| error.stable_reason().to_owned())
@@ -386,10 +396,10 @@ mod tests {
                 "\\i root.psql\n\\include common.psql\n\\ir child.psql\n\\include_relative nested.psql\n"
             ),
             Ok(vec![
-                ("root.psql".to_owned(), false),
-                ("common.psql".to_owned(), false),
-                ("child.psql".to_owned(), true),
-                ("nested.psql".to_owned(), true),
+                ("root.psql".to_owned(), false, None),
+                ("common.psql".to_owned(), false, None),
+                ("child.psql".to_owned(), true, None),
+                ("nested.psql".to_owned(), true, None),
             ])
         );
         assert_eq!(
@@ -410,14 +420,17 @@ mod tests {
         );
         assert_eq!(
             scan("\\cd migrations\n\\ir child.psql\n"),
-            Err(
-                "a psql include follows \\cd, so its effective directory cannot be proven statically"
-                    .to_owned()
-            )
+            Ok(vec![(
+                "child.psql".to_owned(),
+                true,
+                Some(
+                    "a psql include follows \\cd, so its effective directory cannot be proven statically"
+                ),
+            )])
         );
         assert_eq!(
             scan("\\cd migrations\n\\i /absolute/child.psql\n"),
-            Ok(vec![("/absolute/child.psql".to_owned(), false)])
+            Ok(vec![("/absolute/child.psql".to_owned(), false, None)])
         );
     }
 
