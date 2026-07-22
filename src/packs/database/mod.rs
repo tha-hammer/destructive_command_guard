@@ -11,6 +11,8 @@
 
 pub mod mongodb;
 pub mod mysql;
+#[cfg(test)]
+pub(crate) mod mysql_analyzer;
 pub mod postgresql;
 #[allow(
     dead_code,

@@ -603,3 +603,113 @@ fn psql_generic_dynamic_path_error_precedes_changed_directory_error() {
         "an executable database.postgresql include uses a dynamic file path",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR C: MySQL/MariaDB analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mysql_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create MySQL closure fixture directory");
+    std::fs::write(temp.path().join("root.mysql"), "source child.mysql\n")
+        .expect("write MySQL root fixture");
+    std::fs::write(temp.path().join("child.mysql"), "DROP TABLE users;\n")
+        .expect("write destructive MySQL child fixture");
+
+    let command = "mysql -e 'source root.mysql'";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-file analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested MySQL denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.mysql",
+        "drop-table",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested MySQL match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-table"));
+}
+
+#[test]
+fn mysql_destructive_parent_match_precedes_a_missing_include() {
+    let temp = tempfile::tempdir().expect("create MySQL precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.mysql"),
+        "DROP TABLE users;\nsource\n",
+    )
+    .expect("write destructive MySQL parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.mysql",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path("mysql -e 'source parent.mysql'", temp.path());
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive MySQL parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+    assert_eq!(info.source, MatchSource::Pack);
+}
+
+fn assert_mysql_unverified_reason(command: &str, expected_detail: &str) {
+    let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified MySQL input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        format!(
+            "A protected REPL receives indirect input that dcg cannot statically verify: {expected_detail}."
+        )
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn mysql_nested_include_failures_keep_their_exact_public_reasons() {
+    assert_mysql_unverified_reason(
+        "mysql -e 'source'",
+        "an executable database include has no file operand",
+    );
+    assert_mysql_unverified_reason(
+        "mysql -e 'source $(printf child.mysql)'",
+        "an executable database.mysql include uses a dynamic file path",
+    );
+}
