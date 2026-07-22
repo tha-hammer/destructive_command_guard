@@ -6,7 +6,8 @@
 //! treat comments and string literals as executable SQL. This module therefore
 //! exposes two bounded semantic layers for the evaluator:
 //!
-//! - [`analyze_snow_sql_args`] identifies code/file/stdin inputs to `snow sql`.
+//! - [`super::snowflake_analyzer::SnowflakeAnalyzer`] identifies code/file/stdin
+//!   inputs to `snow sql`.
 //! - [`scan_sql`] lexes complete SQL payloads statement-by-statement and returns
 //!   a stable rule name, a safe result, or a fail-closed unverified result.
 //! - [`scan_sql_report`] retains every guarded statement in deterministic source
@@ -17,7 +18,9 @@ use crate::normalize::{
     NormalizeTokenKind, ShellDialect, ShellTokenDecoder, ShellTokenRole, strip_wrapper_prefixes,
     tokenize_for_shell_dialect,
 };
-use crate::packs::{DestructivePattern, Pack, PatternSuggestion, SafePattern, Severity};
+use crate::packs::{
+    AnalyzeArgs, DestructivePattern, Pack, PatternSuggestion, SafePattern, Severity,
+};
 use std::path::PathBuf;
 
 pub(crate) const MAX_SNOWFLAKE_CLI_BYTES: usize = 64 * 1024;
@@ -191,7 +194,9 @@ fn powershell_dynamic_snow_sql_target(segment: &str) -> bool {
     let Some(args) = decode_static_words(tail, ShellDialect::PowerShell) else {
         return false;
     };
-    analyze_snow_sql_args(&args).is_sql_command()
+    super::snowflake_analyzer::SnowflakeAnalyzer
+        .analyze_args(&args)
+        .is_sql_command()
 }
 
 /// Whether a statement-leading PowerShell call operator has a dynamic target
@@ -713,363 +718,6 @@ impl Default for SnowflakeTemplating {
     fn default() -> Self {
         Self::Enabled
     }
-}
-
-/// Parsed code-bearing surfaces of one `snow sql` argv vector.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SnowSqlCliAnalysis<'a> {
-    /// SQL values supplied by `-q` / `--query`.
-    pub query_values: Vec<&'a str>,
-    /// Files supplied by repeatable `-f` / `--filename`.
-    pub file_values: Vec<&'a str>,
-    /// Whether stdin is executable SQL (`-i`, a stdin pseudo-file, or REPL).
-    pub reads_stdin_as_code: bool,
-    /// Whether nested remote sources are rejected by the CLI.
-    pub local_only: bool,
-    /// Effective client-side templating behavior.
-    pub templating: SnowflakeTemplating,
-    /// Whether SQL comments survive client-side templating.
-    pub retain_comments: bool,
-    /// Why argv analysis must fail closed, if option arity was ambiguous.
-    pub unverified_reason: Option<&'static str>,
-}
-
-impl SnowSqlCliAnalysis<'_> {
-    /// True when the argv vector is a modern `snow sql` invocation.
-    #[must_use]
-    pub fn is_sql_command(&self) -> bool {
-        !self.query_values.is_empty()
-            || !self.file_values.is_empty()
-            || self.reads_stdin_as_code
-            || self.local_only
-            || self.unverified_reason.is_some()
-    }
-}
-
-/// Parse arguments after the `snow` executable and identify executable SQL.
-///
-/// Unknown/future options are fail-closed because their arity can hide a later
-/// `-q` or `-f` operand. `snow sql` without an explicit source enters the REPL,
-/// so stdin remains code-bearing when the shell supplies a pipe or redirect.
-#[must_use]
-pub fn analyze_snow_sql_args(args: &[String]) -> SnowSqlCliAnalysis<'_> {
-    const VALUE_OPTIONS: &[&str] = &[
-        "variable",
-        "enable-templating",
-        "project",
-        "env",
-        "connection",
-        "environment",
-        "host",
-        "port",
-        "account",
-        "accountname",
-        "user",
-        "username",
-        "password",
-        "authenticator",
-        "workload-identity-provider",
-        "private-key-file",
-        "private-key-path",
-        "token",
-        "token-file-path",
-        "database",
-        "dbname",
-        "schema",
-        "schemaname",
-        "role",
-        "rolename",
-        "warehouse",
-        "mfa-passcode",
-        "diag-log-path",
-        "diag-allowlist-path",
-        "oauth-client-id",
-        "oauth-client-secret",
-        "oauth-authorization-url",
-        "oauth-token-request-url",
-        "oauth-redirect-uri",
-        "oauth-scope",
-        "format",
-        "decimal-precision",
-    ];
-    const FLAG_OPTIONS: &[&str] = &[
-        "retain-comments",
-        "single-transaction",
-        "no-single-transaction",
-        "local-only",
-        "no-prompt-exit-repl",
-        "temporary-connection",
-        "enable-diag",
-        "oauth-disable-pkce",
-        "oauth-enable-refresh-tokens",
-        "oauth-enable-single-use-refresh-tokens",
-        "client-store-temporary-credential",
-        "verbose",
-        "debug",
-        "silent",
-        "enhanced-exit-codes",
-    ];
-
-    let mut pre_index = 0usize;
-    let sql_index = loop {
-        let Some(arg) = args.get(pre_index) else {
-            return SnowSqlCliAnalysis::default();
-        };
-        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V") {
-            return SnowSqlCliAnalysis::default();
-        }
-        if arg == "sql" {
-            break pre_index;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if VALUE_OPTIONS.contains(&name) {
-                if attached.is_none() {
-                    if args.get(pre_index + 1).is_none() {
-                        return SnowSqlCliAnalysis::default();
-                    }
-                    pre_index += 2;
-                } else {
-                    pre_index += 1;
-                }
-                continue;
-            }
-            if FLAG_OPTIONS.contains(&name) && attached.is_none() {
-                pre_index += 1;
-                continue;
-            }
-            return ambiguous_pre_sql_option(args, pre_index);
-        }
-        if matches!(arg.as_str(), "-D" | "-p" | "-c") {
-            if args.get(pre_index + 1).is_none() {
-                return SnowSqlCliAnalysis::default();
-            }
-            pre_index += 2;
-            continue;
-        }
-        if arg.starts_with("-D") || arg.starts_with("-p") || arg.starts_with("-c") {
-            pre_index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-x" | "-v") {
-            pre_index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            return ambiguous_pre_sql_option(args, pre_index);
-        }
-        // The first positional token is the command group. A connection or
-        // option value named `sql` must not be mistaken for that group.
-        return SnowSqlCliAnalysis::default();
-    };
-
-    let mut analysis = SnowSqlCliAnalysis::default();
-    let mut explicit_source = false;
-    let mut index = sql_index + 1;
-    while index < args.len() {
-        let arg = &args[index];
-        if matches!(arg.as_str(), "--help" | "-h") {
-            return SnowSqlCliAnalysis::default();
-        }
-        if arg == "--" {
-            analysis.unverified_reason = Some(
-                "snow sql accepts no positional SQL operands, but argv contains an option terminator",
-            );
-            break;
-        }
-        if matches!(arg.as_str(), "-q" | "--query") {
-            let Some(value) = args.get(index + 1) else {
-                analysis.unverified_reason =
-                    Some("snow sql query option is missing its SQL operand");
-                break;
-            };
-            analysis.query_values.push(value);
-            explicit_source = true;
-            index += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--query=") {
-            if value.is_empty() {
-                analysis.unverified_reason =
-                    Some("snow sql query option has an empty attached operand");
-                break;
-            }
-            analysis.query_values.push(value);
-            explicit_source = true;
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("-q")
-            .and_then(|value| (!value.is_empty()).then_some(value.trim_start_matches('=')))
-        {
-            if value.is_empty() {
-                analysis.unverified_reason =
-                    Some("snow sql query option has an empty attached operand");
-                break;
-            }
-            analysis.query_values.push(value);
-            explicit_source = true;
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-f" | "--filename") {
-            let Some(value) = args.get(index + 1) else {
-                analysis.unverified_reason =
-                    Some("snow sql filename option is missing its path operand");
-                break;
-            };
-            if path_reads_stdin(value) {
-                analysis.reads_stdin_as_code = true;
-            } else {
-                analysis.file_values.push(value);
-            }
-            explicit_source = true;
-            index += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--filename=") {
-            if value.is_empty() {
-                analysis.unverified_reason =
-                    Some("snow sql filename option has an empty attached operand");
-                break;
-            }
-            if path_reads_stdin(value) {
-                analysis.reads_stdin_as_code = true;
-            } else {
-                analysis.file_values.push(value);
-            }
-            explicit_source = true;
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("-f")
-            .and_then(|value| (!value.is_empty()).then_some(value.trim_start_matches('=')))
-        {
-            if value.is_empty() {
-                analysis.unverified_reason =
-                    Some("snow sql filename option has an empty attached operand");
-                break;
-            }
-            if path_reads_stdin(value) {
-                analysis.reads_stdin_as_code = true;
-            } else {
-                analysis.file_values.push(value);
-            }
-            explicit_source = true;
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-i" | "--stdin") {
-            analysis.reads_stdin_as_code = true;
-            explicit_source = true;
-            index += 1;
-            continue;
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if name == "local-only" && attached.is_none() {
-                analysis.local_only = true;
-                index += 1;
-                continue;
-            }
-            if name == "retain-comments" && attached.is_none() {
-                analysis.retain_comments = true;
-                index += 1;
-                continue;
-            }
-            if VALUE_OPTIONS.contains(&name) {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.unverified_reason =
-                        Some("snow sql option is missing its required value");
-                    break;
-                };
-                if name == "enable-templating" {
-                    analysis.templating = if value.eq_ignore_ascii_case("none") {
-                        SnowflakeTemplating::Disabled
-                    } else {
-                        SnowflakeTemplating::Enabled
-                    };
-                }
-                index += 1;
-                continue;
-            }
-            if FLAG_OPTIONS.contains(&name) && attached.is_none() {
-                index += 1;
-                continue;
-            }
-            analysis.unverified_reason =
-                Some("snow sql contains an unknown option whose operand arity cannot be proven");
-            break;
-        }
-
-        if matches!(arg.as_str(), "-D" | "-p" | "-c") {
-            if args.get(index + 1).is_none() {
-                analysis.unverified_reason =
-                    Some("snow sql short option is missing its required value");
-                break;
-            }
-            index += 2;
-            continue;
-        }
-        if arg.starts_with("-D") || arg.starts_with("-p") || arg.starts_with("-c") {
-            if arg.len() == 2 {
-                analysis.unverified_reason =
-                    Some("snow sql short option is missing its required value");
-                break;
-            }
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-x" | "-v") {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            analysis.unverified_reason = Some(
-                "snow sql contains an unknown short option whose operand arity cannot be proven",
-            );
-            break;
-        }
-
-        analysis.unverified_reason = Some(UNEXPECTED_POSITIONAL_REASON);
-        break;
-    }
-
-    if !explicit_source && analysis.unverified_reason.is_none() {
-        analysis.reads_stdin_as_code = true;
-    }
-    analysis
-}
-
-fn path_reads_stdin(path: &str) -> bool {
-    let normalized = path.trim().trim_matches(['\'', '"']);
-    matches!(
-        normalized,
-        "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
-    ) || normalized.starts_with("/dev/fd/0/")
-        || normalized.starts_with("/proc/self/fd/0/")
-}
-
-fn ambiguous_pre_sql_option(args: &[String], option_index: usize) -> SnowSqlCliAnalysis<'_> {
-    let mut analysis = SnowSqlCliAnalysis::default();
-    if args[option_index + 1..].iter().any(|arg| arg == "sql") {
-        analysis.unverified_reason = Some(
-            "snow contains an unknown global option whose operand arity obscures a later sql command",
-        );
-    }
-    analysis
 }
 
 /// A semantic Snowflake SQL match.
@@ -2268,10 +1916,6 @@ mod tests {
         }
     }
 
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(ToString::to_string).collect()
-    }
-
     #[test]
     fn candidate_override_is_dialect_aware_and_command_position_only() {
         let cases = [
@@ -2297,7 +1941,8 @@ mod tests {
                 "{command}"
             );
             let args = snow_cli_args_in_dialect(command, dialect);
-            let analysis = analyze_snow_sql_args(&args[0]);
+            let analysis =
+                super::super::snowflake_analyzer::SnowflakeAnalyzer.analyze_args(&args[0]);
             assert_eq!(analysis.query_values, [expected_query], "{command}");
         }
 
@@ -2344,7 +1989,9 @@ mod tests {
         let args = snow_cli_args_in_dialect(literal_posix_target, ShellDialect::Posix);
         assert_eq!(args.len(), 1);
         assert_eq!(
-            analyze_snow_sql_args(&args[0]).query_values,
+            super::super::snowflake_analyzer::SnowflakeAnalyzer
+                .analyze_args(&args[0])
+                .query_values,
             ["DROP DATABASE analytics_prod"],
         );
         for command in [
@@ -2384,70 +2031,6 @@ mod tests {
             SnowflakeSqlReportScan::Match(report) => report,
             result => panic!("expected complete findings for {sql:?}, got {result:?}"),
         }
-    }
-
-    #[test]
-    fn cli_analysis_covers_query_file_stdin_and_current_options() {
-        let args = strings(&[
-            "--connection",
-            "prod",
-            "sql",
-            "--query=SELECT 1",
-            "-f",
-            "migrations/2026 07 cleanup.sql",
-            "-fmore.sql",
-            "--local-only",
-            "--retain-comments",
-            "--format",
-            "JSON_EXT",
-        ]);
-        let analysis = analyze_snow_sql_args(&args);
-        assert_eq!(analysis.query_values, ["SELECT 1"]);
-        assert_eq!(
-            analysis.file_values,
-            ["migrations/2026 07 cleanup.sql", "more.sql"]
-        );
-        assert!(analysis.local_only);
-        assert!(analysis.retain_comments);
-        assert!(!analysis.reads_stdin_as_code);
-        assert_eq!(analysis.unverified_reason, None);
-
-        let stdin_args = strings(&["sql", "-i"]);
-        let stdin = analyze_snow_sql_args(&stdin_args);
-        assert!(stdin.reads_stdin_as_code);
-        let repl_args = strings(&["sql"]);
-        let repl = analyze_snow_sql_args(&repl_args);
-        assert!(repl.reads_stdin_as_code);
-        let non_sql_args = strings(&["connection", "list"]);
-        let non_sql = analyze_snow_sql_args(&non_sql_args);
-        assert!(!non_sql.is_sql_command());
-        let sql_connection_name = strings(&["--connection", "sql", "connection", "list"]);
-        assert!(!analyze_snow_sql_args(&sql_connection_name).is_sql_command());
-
-        let stdin_file = strings(&["sql", "--filename", "/dev/stdin"]);
-        let stdin_file = analyze_snow_sql_args(&stdin_file);
-        assert!(stdin_file.file_values.is_empty());
-        assert!(stdin_file.reads_stdin_as_code);
-    }
-
-    #[test]
-    fn cli_analysis_fails_closed_on_ambiguous_argv() {
-        for args in [
-            strings(&["sql", "--future-option", "-q", "DROP TABLE prod.t"]),
-            strings(&["--future-global", "value", "sql", "-q", "DROP TABLE prod.t"]),
-            strings(&["sql", "--query"]),
-            strings(&["sql", "unexpected.sql"]),
-        ] {
-            assert!(analyze_snow_sql_args(&args).unverified_reason.is_some());
-        }
-        let disabled_args = strings(&[
-            "sql",
-            "--enable-templating=NONE",
-            "-q",
-            "SELECT '<% inert %>'",
-        ]);
-        let disabled = analyze_snow_sql_args(&disabled_args);
-        assert_eq!(disabled.templating, SnowflakeTemplating::Disabled);
     }
 
     #[test]

@@ -14,5 +14,6 @@ pub mod mysql;
 pub mod postgresql;
 pub mod redis;
 pub mod snowflake;
+pub(crate) mod snowflake_analyzer;
 pub mod sqlite;
 pub mod supabase;

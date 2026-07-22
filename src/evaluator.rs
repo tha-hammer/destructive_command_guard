@@ -54,8 +54,10 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
+use crate::packs::database::snowflake_analyzer::SnowflakeAnalyzer;
 use crate::packs::{
-    PatternSuggestion, REGISTRY, pack_aware_quick_reject, pack_aware_quick_reject_with_normalized,
+    AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
+    pack_aware_quick_reject_with_normalized,
 };
 use crate::pending_exceptions::AllowOnceStore;
 use crate::perf::Deadline;
@@ -7182,7 +7184,7 @@ fn indirect_flow_for_consumer(
         .flatten()
         .filter(|(executable, _)| executable == "snow")
         .map(|(_, args)| {
-            let analysis = crate::packs::database::snowflake::analyze_snow_sql_args(&args);
+            let analysis = SnowflakeAnalyzer.analyze_args(&args);
             (
                 analysis.templating,
                 analysis.retain_comments,
@@ -7609,10 +7611,7 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
             Some("database.mongodb")
         }
         "sqlite3" if analyze_sqlite_cli_args(&args).reads_stdin_as_code => Some("database.sqlite"),
-        "snow"
-            if crate::packs::database::snowflake::analyze_snow_sql_args(&args)
-                .reads_stdin_as_code =>
-        {
+        "snow" if SnowflakeAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.snowflake")
         }
         _ => None,
@@ -10168,8 +10167,7 @@ fn command_argument_payloads(
     let Some((executable, args)) = command_tokens(&masked.command) else {
         return Ok(Vec::new());
     };
-    let snowflake_analysis = (executable == "snow")
-        .then(|| crate::packs::database::snowflake::analyze_snow_sql_args(&args));
+    let snowflake_analysis = (executable == "snow").then(|| SnowflakeAnalyzer.analyze_args(&args));
 
     let mut flows = Vec::new();
     for (pack_id, value) in code_argument_slots(&executable, &args) {
@@ -10359,7 +10357,7 @@ fn collect_dialect_snowflake_flows(
     let arg_sets = crate::packs::database::snowflake::snow_cli_args_in_dialect(command, dialect);
     let has_complete_unknown_dialect_parse = dialect == ShellDialect::Unknown
         && arg_sets.iter().any(|args| {
-            let analysis = crate::packs::database::snowflake::analyze_snow_sql_args(args);
+            let analysis = SnowflakeAnalyzer.analyze_args(args);
             analysis.is_sql_command() && analysis.unverified_reason.is_none()
         });
     let mut flows = Vec::new();
@@ -10381,7 +10379,7 @@ fn collect_dialect_snowflake_flows(
         );
     }
     for args in arg_sets {
-        let analysis = crate::packs::database::snowflake::analyze_snow_sql_args(&args);
+        let analysis = SnowflakeAnalyzer.analyze_args(&args);
         // Unknown-dialect recovery intentionally tries POSIX, PowerShell, and
         // Cmd. A POSIX single-quoted query is also tokenizable as Cmd, where
         // single quotes are ordinary bytes: the alternate parse sees a
@@ -10610,7 +10608,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.sqlite", value))
             .collect(),
-        "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
+        "snow" => SnowflakeAnalyzer
+            .analyze_args(args)
             .query_values
             .into_iter()
             .map(|value| ("database.snowflake", value))
@@ -10646,7 +10645,8 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.sqlite", value))
             .collect(),
-        "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
+        "snow" => SnowflakeAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.snowflake", value))
@@ -10661,7 +10661,8 @@ fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
         "mysql" | "mariadb" => analyze_mysql_cli_args(args).has_unverified_file_source,
         "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
         "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
-        "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
+        "snow" => SnowflakeAnalyzer
+            .analyze_args(args)
             .unverified_reason
             .is_some(),
         _ => false,
