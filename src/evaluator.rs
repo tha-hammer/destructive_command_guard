@@ -60,6 +60,7 @@ use crate::normalize::{
 use crate::packs::database::{
     CommandFileOperand, DatabaseMetaDialect, NestedReferenceScanError, command_file_operand,
     database_backslash_meta_fragments, file_path_may_read_stdin,
+    mongodb_analyzer::{self, MongoCliAnalyzer},
     mysql_analyzer::{self, MysqlCliAnalyzer},
     psql_analyzer::{self, PsqlCliAnalyzer},
     redis_analyzer::RedisCliAnalyzer,
@@ -7617,7 +7618,7 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
         "mysql" | "mariadb" if MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mysql")
         }
-        "mongo" | "mongosh" if analyze_mongo_cli_args(&args).reads_stdin_as_code => {
+        "mongo" | "mongosh" if MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mongodb")
         }
         "sqlite3" if analyze_sqlite_cli_args(&args).reads_stdin_as_code => Some("database.sqlite"),
@@ -7703,486 +7704,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct MongoCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_mongo_cli_args(args: &[String]) -> MongoCliAnalysis<'_> {
-    const VALUE_OPTIONS: &[&str] = &[
-        "apiVersion",
-        "authenticationDatabase",
-        "authenticationMechanism",
-        "awsAccessKeyId",
-        "awsSecretAccessKey",
-        "awsSessionToken",
-        "browser",
-        "cryptSharedLibPath",
-        "gssapiServiceName",
-        "host",
-        "keyVaultNamespace",
-        "port",
-        "sspiHostnameCanonicalization",
-        "tlsCAFile",
-        "tlsCRLFile",
-        "tlsCertificateKeyFile",
-        "tlsCertificateKeyFilePassword",
-        "tlsCertificateSelector",
-        "tlsDisabledProtocols",
-        "username",
-    ];
-    const FLAG_OPTIONS: &[&str] = &[
-        "apiDeprecationErrors",
-        "apiStrict",
-        "nodb",
-        "no-browser",
-        "no-quiet",
-        "norc",
-        "oidcDumpTokens",
-        "oidcIdTokenAsAccessToken",
-        "oidcNoNonce",
-        "oidcTrustedEndpoint",
-        "quiet",
-        "retryWrites",
-        "skipStartupWarnings",
-        "tls",
-        "tlsAllowInvalidCertificates",
-        "tlsAllowInvalidHostnames",
-        "tlsUseSystemCA",
-        "verbose",
-    ];
-
-    let mut analysis = MongoCliAnalysis::default();
-    let mut positionals = Vec::new();
-    let mut shell_after_program = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            positionals.push(arg.as_str());
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "--build-info") {
-            return MongoCliAnalysis::default();
-        }
-        if arg == "--shell" {
-            shell_after_program = true;
-            index += 1;
-            continue;
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if matches!(name, "eval" | "file") {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                if name == "eval" {
-                    analysis.code_values.push(value);
-                } else {
-                    analysis.file_values.push(value);
-                }
-                index += 1;
-                continue;
-            }
-            if matches!(name, "json" | "oidcFlows" | "oidcRedirectUri") {
-                // These options accept attached values (`--json=relaxed`) but
-                // their bare forms do not consume a following option.
-                index += 1;
-                continue;
-            }
-            if name == "password" {
-                if attached.is_none()
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|value| !value.starts_with('-'))
-                {
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if VALUE_OPTIONS.contains(&name) {
-                if attached.is_none() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if FLAG_OPTIONS.contains(&name) {
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if option == 'f' {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                analysis.file_values.push(value);
-                index += 1;
-                continue;
-            }
-            if matches!(option, 'p' | 'u') {
-                if attached.is_empty()
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|value| !value.starts_with('-'))
-                {
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-        }
-
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    let positional_index = usize::from(positionals.first().is_some_and(|value| {
-        value.starts_with("mongodb://")
-            || value.starts_with("mongodb+srv://")
-            || !looks_like_javascript_file(value)
-    }));
-    analysis
-        .file_values
-        .extend(positionals[positional_index..].iter().copied());
-    for &code in &analysis.code_values {
-        for include in mongo_load_file_references(code) {
-            match include {
-                Some(path) => analysis.file_values.push(path),
-                None => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    let has_program = !analysis.code_values.is_empty() || !analysis.file_values.is_empty();
-    analysis.reads_stdin_as_code = shell_after_program
-        || !has_program
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn looks_like_javascript_file(value: &str) -> bool {
-    Path::new(value).extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("js")
-            || extension.eq_ignore_ascii_case("mjs")
-            || extension.eq_ignore_ascii_case("cjs")
-            || extension.eq_ignore_ascii_case("mongodb")
-    })
-}
-
-fn mongo_load_file_references(code: &str) -> Vec<Option<&str>> {
-    let mut references = Vec::new();
-    if (code.contains("globalThis[") || code.contains("this[")) && code.contains("load") {
-        references.push(None);
-    }
-    let bytes = code.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            index = javascript_line_comment_end(code, index + 2);
-            continue;
-        }
-        if bytes[index] == b'/'
-            && bytes.get(index + 1) != Some(&b'*')
-            && javascript_regex_can_start(code, index)
-        {
-            let Some(end) = skip_javascript_regex(code, index) else {
-                references.push(None);
-                break;
-            };
-            index = end;
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            let body_start = index + 2;
-            match code[body_start..].find("*/") {
-                Some(offset) => {
-                    index = body_start + offset + 2;
-                }
-                None => {
-                    index = bytes.len();
-                }
-            }
-            continue;
-        }
-        if matches!(bytes[index], b'\'' | b'"' | b'`') {
-            let start = index;
-            index = skip_javascript_string(code, index).unwrap_or(bytes.len());
-            if bytes[start] == b'`'
-                && code[start..index].contains("${")
-                && ["load", "\\u", "eval", "Function", "globalThis", "this["]
-                    .iter()
-                    .any(|marker| code[start..index].contains(marker))
-            {
-                references.push(None);
-            }
-            continue;
-        }
-        if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'u') {
-            references.push(None);
-            index += 2;
-            continue;
-        }
-        if bytes[index].is_ascii_alphabetic() || matches!(bytes[index], b'_' | b'$') {
-            let start = index;
-            index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'$'))
-            {
-                index += 1;
-            }
-            let identifier = &code[start..index];
-            if matches!(identifier, "eval" | "Function") {
-                if skip_javascript_trivia(code, index)
-                    .is_some_and(|open| bytes.get(open) == Some(&b'('))
-                {
-                    references.push(None);
-                }
-                continue;
-            }
-            if identifier != "load" {
-                continue;
-            }
-            let Some(open) = skip_javascript_trivia(code, index) else {
-                references.push(None);
-                break;
-            };
-            if bytes.get(open) != Some(&b'(') {
-                references.push(None);
-                index = open.saturating_add(1);
-                continue;
-            }
-            let Some(value_start) = skip_javascript_trivia(code, open + 1) else {
-                references.push(None);
-                break;
-            };
-            let Some(quote @ (b'\'' | b'"')) = bytes.get(value_start).copied() else {
-                references.push(None);
-                index = open + 1;
-                continue;
-            };
-            let content_start = value_start + 1;
-            let mut cursor = content_start;
-            let mut escaped = false;
-            while cursor < bytes.len() && bytes[cursor] != quote {
-                if bytes[cursor] == b'\\' {
-                    escaped = true;
-                    let Some(next) = code[cursor + 1..].chars().next() else {
-                        references.push(None);
-                        return references;
-                    };
-                    cursor += 1 + next.len_utf8();
-                } else {
-                    let Some(ch) = code[cursor..].chars().next() else {
-                        break;
-                    };
-                    cursor += ch.len_utf8();
-                }
-            }
-            if cursor >= bytes.len() {
-                references.push(None);
-                break;
-            }
-            let Some(close) = skip_javascript_trivia(code, cursor + 1) else {
-                references.push(None);
-                break;
-            };
-            if escaped || bytes.get(close) != Some(&b')') {
-                references.push(None);
-            } else {
-                references.push(Some(&code[content_start..cursor]));
-            }
-            index = close.saturating_add(1);
-            continue;
-        }
-        let Some(ch) = code[index..].chars().next() else {
-            break;
-        };
-        index += ch.len_utf8();
-    }
-    references
-}
-
-fn skip_javascript_string(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let quote = *bytes.get(start)?;
-    let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            let next = code[index + 1..].chars().next()?;
-            index += 1 + next.len_utf8();
-            continue;
-        }
-        if bytes[index] == quote {
-            return Some(index + 1);
-        }
-        let ch = code[index..].chars().next()?;
-        index += ch.len_utf8();
-    }
-    None
-}
-
-fn javascript_regex_can_start(code: &str, slash: usize) -> bool {
-    let prefix = code[..slash].trim_end();
-    let Some(last) = prefix.chars().next_back() else {
-        return true;
-    };
-    if matches!(
-        last,
-        '(' | '['
-            | '{'
-            | '='
-            | ','
-            | ':'
-            | ';'
-            | '!'
-            | '&'
-            | '|'
-            | '?'
-            | '+'
-            | '-'
-            | '*'
-            | '%'
-            | '^'
-            | '~'
-            | '<'
-            | '>'
-    ) {
-        return true;
-    }
-    let word_start = prefix
-        .rfind(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '$'))
-        .map_or(0, |index| index + 1);
-    matches!(
-        &prefix[word_start..],
-        "return"
-            | "throw"
-            | "case"
-            | "delete"
-            | "void"
-            | "typeof"
-            | "yield"
-            | "await"
-            | "else"
-            | "do"
-            | "in"
-            | "instanceof"
-            | "new"
-    )
-}
-
-fn skip_javascript_regex(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let mut index = start + 1;
-    let mut in_class = false;
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            let next = code[index + 1..].chars().next()?;
-            index += 1 + next.len_utf8();
-            continue;
-        }
-        if bytes[index] == b'[' {
-            in_class = true;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b']' {
-            in_class = false;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'/' && !in_class {
-            index += 1;
-            while bytes.get(index).is_some_and(u8::is_ascii_alphabetic) {
-                index += 1;
-            }
-            return Some(index);
-        }
-        if matches!(bytes[index], b'\n' | b'\r') {
-            return None;
-        }
-        let ch = code[index..].chars().next()?;
-        if matches!(ch, '\u{2028}' | '\u{2029}') {
-            return None;
-        }
-        index += ch.len_utf8();
-    }
-    None
-}
-
-fn skip_javascript_trivia(code: &str, mut index: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    loop {
-        while let Some(ch) = code[index..].chars().next() {
-            if !ch.is_whitespace() && ch != '\u{feff}' {
-                break;
-            }
-            index += ch.len_utf8();
-        }
-        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'/') {
-            index = javascript_line_comment_end(code, index + 2);
-            continue;
-        }
-        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'*') {
-            let end = code[index + 2..].find("*/")?;
-            index += 2 + end + 2;
-            continue;
-        }
-        return Some(index);
-    }
-}
-
-fn javascript_line_comment_end(code: &str, start: usize) -> usize {
-    code[start..]
-        .char_indices()
-        .find(|(_, ch)| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-        .map_or(code.len(), |(offset, ch)| start + offset + ch.len_utf8())
 }
 
 #[derive(Debug, Default)]
@@ -9907,7 +9428,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.mysql", value))
             .collect(),
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args)
+        "mongo" | "mongosh" => MongoCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.mongodb", value))
@@ -9946,7 +9468,8 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.mysql", value))
             .collect(),
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args)
+        "mongo" | "mongosh" => MongoCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.mongodb", value))
@@ -9977,7 +9500,11 @@ fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
                 .analyze_args(args)
                 .has_unverified_file_source
         }
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
+        "mongo" | "mongosh" => {
+            MongoCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
         "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
         "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
             .unverified_reason
@@ -10432,15 +9959,15 @@ fn database_nested_file_references(
             }
         }
         "database.mongodb" => {
-            for reference in mongo_load_file_references(payload) {
-                let Some(path) = reference else {
-                    return Err(
-                        "a MongoDB load() call does not contain one static quoted path".to_string(),
-                    );
-                };
+            let scanned = mongodb_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
+                }
                 references.push(NestedDatabaseFile {
-                    path: PathBuf::from(path),
-                    relative_to_parent: false,
+                    path: PathBuf::from(reference.path),
+                    relative_to_parent: reference.relative_to_parent,
                 });
             }
         }
@@ -15566,14 +15093,14 @@ mod tests {
             .map(str::to_string)
             .collect::<Vec<_>>();
         assert!(
-            analyze_mongo_cli_args(&args).reads_stdin_as_code,
+            MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code,
             "mongosh option values must not masquerade as --eval"
         );
 
         for args in [vec!["--version"], vec!["--help"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(!MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code);
-            assert!(!analyze_mongo_cli_args(&args).reads_stdin_as_code);
+            assert!(!MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code);
         }
     }
 
@@ -15609,6 +15136,36 @@ mod tests {
             unverified_embedded_file_source("mariadb", &missing_include_args)
         );
         assert_eq!(pipe_consumer_pack("mysql"), pipe_consumer_pack("mariadb"));
+    }
+
+    #[test]
+    fn mongo_and_mongosh_dispatch_through_the_same_cli_analyzer() {
+        let code_args = ["--eval", "db.users.drop()"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            code_argument_slots("mongo", &code_args),
+            code_argument_slots("mongosh", &code_args)
+        );
+
+        let load_args = ["--eval", "load('child.js')"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file_argument_slots("mongo", &load_args),
+            file_argument_slots("mongosh", &load_args)
+        );
+        let dynamic_load_args = ["--eval", "load(path)"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unverified_embedded_file_source("mongo", &dynamic_load_args),
+            unverified_embedded_file_source("mongosh", &dynamic_load_args)
+        );
+        assert_eq!(pipe_consumer_pack("mongo"), pipe_consumer_pack("mongosh"));
     }
 
     #[test]
