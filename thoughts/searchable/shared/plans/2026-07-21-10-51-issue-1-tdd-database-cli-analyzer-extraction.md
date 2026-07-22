@@ -1078,6 +1078,59 @@ still runs first, and the deferred typed error is applied only on fallthrough.
 This closes the review gap without copying shell grammar into the pack or
 changing either observable reason.
 
+### PR B root-cause investigation and validation closeout
+
+PR B is closed and locally validated at `33783ec`. Its Rust checks, regression
+corpus, full test suite, clippy, format, Linux all-target check, and 356-case e2e
+suite passed. As with PR A, the local Windows cross-check remains explicitly
+deferred to CI because this sandbox lacks the required target and MinGW
+toolchain; the gate itself remains required and unchanged.
+
+The first canonical process comparison reported p99 overages for
+`valkey_inline` (9.266 ms at the PR A measurement to 13.921 ms),
+`mysql_inline` (20.464 ms to 24.840 ms), and `psql_file` (16.026 ms to
+18.480 ms). A root-cause investigation found no production regression:
+
+- The archived distributions kept their centers flat: p50 was 6.230 ms to
+  6.222 ms for `valkey_inline`, 14.030 ms to 14.067 ms for `mysql_inline`,
+  and 11.873 ms to 11.796 ms for `psql_file`; only their small-sample upper
+  tails moved.
+- Release binaries built for all PR B boundaries and measured in randomized,
+  interleaved same-session order showed flat-or-faster means and medians. At
+  the two production tips, `valkey_inline` measured 6.883 ms to 6.791 ms mean,
+  6.508 ms to 6.486 ms p50, and 11.691 ms to 11.501 ms p99. `mysql_inline`
+  measured 11.383 ms to 11.323 ms mean and 10.927 ms to 10.876 ms p50;
+  `psql_file` measured 14.725 ms to 14.649 ms mean and 14.264 ms to
+  14.154 ms p50.
+- Test-only commits `1bb0a5e` and `0d8c5b5` produced byte-identical release
+  binaries, yet their 500-run p99s differed by 0.312 ms for `valkey_inline`,
+  1.122 ms for `mysql_inline`, 2.965 ms for `mariadb_inline`, and 0.592 ms for
+  `psql_file`. This is a direct control demonstrating process/scheduler tail
+  variance with identical executable code.
+- The production `explain` trace for `valkey_inline` reported
+  `quick_rejected: true`; that case exits before `command_argument_payloads`,
+  every Redis/psql `AnalyzeArgs` call, and `Pack::check_with_allowlist`.
+  `AnalyzeArgs` uses direct executable match dispatch and has no runtime
+  registry or loop over analyzer ports. `Pack::check_with_allowlist` scans only
+  the already-selected pack's destructive patterns. PR B did not change the
+  pack registry, enabled pack count, Redis analyzer, Redis pack, or hook setup.
+- A 200-sample interleaved internal `explain` comparison for `valkey_inline`
+  was also flat-or-faster: mean 2,999 us to 2,974 us and p99 4,374 us to
+  3,899 us. Release-mode direct profiles measured Redis inline at 130 ns per
+  iteration (versus PR A's recorded 149 ns), Redis file at 67 ns, Redis stdin
+  at 12 ns, psql inline at 225 ns, psql file at 169 ns, and psql stdin at
+  76 ns. These costs cannot explain millisecond-scale process-tail movement.
+
+The conclusion is that the apparent failures were measurement-tail noise from
+the process-per-invocation harness at `n = 500`, where p99 is determined by
+roughly the six slowest launches, not latency added by PR B. No production code
+change is warranted. The p99 budget equation remains unchanged. The recommended
+harness correction is a paired comparison mode that accepts both binaries and
+randomizes/interleaves their invocations per case, with enough paired batches or
+samples that p99 is supported by dozens of tail observations. Direct/Criterion
+measurements remain the causal check when the process gate reports an overage;
+they do not replace or weaken the process budget.
+
 After every PR, also run:
 
 ```bash
