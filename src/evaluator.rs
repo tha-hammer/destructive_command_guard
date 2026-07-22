@@ -7873,6 +7873,21 @@ fn analyze_psql_args(args: &[String]) -> PsqlCliAnalysis<'_> {
     analysis
 }
 
+#[cfg(test)]
+pub(crate) fn characterize_psql_cli_args(
+    args: &[String],
+) -> (Vec<&str>, Vec<&str>, bool, bool, bool, bool) {
+    let analysis = analyze_psql_args(args);
+    (
+        analysis.code_values,
+        analysis.file_values,
+        analysis.reads_stdin_as_code,
+        analysis.has_unverified_file_source,
+        analysis.no_psqlrc,
+        analysis.skips_startup_files,
+    )
+}
+
 fn psql_code_file_references(command: &str) -> Vec<CommandFileOperand<'_>> {
     command
         .lines()
@@ -10955,6 +10970,23 @@ fn database_nested_file_references(
         _ => {}
     }
     Ok(references)
+}
+
+#[cfg(test)]
+pub(crate) fn characterize_psql_nested_references(
+    payload: &str,
+) -> Result<Vec<(String, bool)>, String> {
+    database_nested_file_references("database.postgresql", payload, false).map(|references| {
+        references
+            .into_iter()
+            .map(|reference| {
+                (
+                    reference.path.to_string_lossy().into_owned(),
+                    reference.relative_to_parent,
+                )
+            })
+            .collect()
+    })
 }
 
 fn database_include_operand(

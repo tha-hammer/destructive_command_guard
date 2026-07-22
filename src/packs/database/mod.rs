@@ -12,6 +12,8 @@
 pub mod mongodb;
 pub mod mysql;
 pub mod postgresql;
+#[cfg(test)]
+pub(crate) mod psql_analyzer;
 pub mod redis;
 pub(crate) mod redis_analyzer;
 pub mod snowflake;
