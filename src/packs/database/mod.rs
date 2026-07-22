@@ -10,6 +10,8 @@
 //! - `Supabase` (`supabase db`, `supabase migration`, `supabase projects`)
 
 pub mod mongodb;
+#[cfg(test)]
+pub(crate) mod mongodb_analyzer;
 pub mod mysql;
 pub(crate) mod mysql_analyzer;
 pub mod postgresql;

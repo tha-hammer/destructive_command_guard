@@ -713,3 +713,104 @@ fn mysql_nested_include_failures_keep_their_exact_public_reasons() {
         "an executable database.mysql include uses a dynamic file path",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR D: MongoDB/mongosh analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mongo_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create MongoDB closure fixture directory");
+    std::fs::write(temp.path().join("root.js"), "load('child.js')\n")
+        .expect("write MongoDB root fixture");
+    std::fs::write(temp.path().join("child.js"), "db.dropDatabase();\n")
+        .expect("write destructive MongoDB child fixture");
+
+    let command = "mongosh root.js";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-load analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested MongoDB denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-database"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.mongodb",
+        "drop-database",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested MongoDB match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-database"));
+}
+
+fn assert_mongo_unverified_reason(command: &str) {
+    let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified MongoDB input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        "A protected REPL receives indirect input that dcg cannot statically verify: a MongoDB load() call does not contain one static quoted path."
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn mongo_computed_load_keeps_its_exact_public_fail_closed_reason() {
+    assert_mongo_unverified_reason("mongosh --eval 'load(path)'");
+}
+
+#[test]
+fn mongo_destructive_parent_match_precedes_a_dynamic_load() {
+    let temp = tempfile::tempdir().expect("create MongoDB precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.js"),
+        "db.users.drop();\nload(path);\n",
+    )
+    .expect("write destructive MongoDB parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.mongodb",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path("mongosh parent.js", temp.path());
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive MongoDB parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-collection"));
+    assert_eq!(info.source, MatchSource::Pack);
+}
