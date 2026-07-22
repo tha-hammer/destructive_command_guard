@@ -1479,7 +1479,7 @@ assertions, bounds, or lints to make a refactor pass.
 - [x] Behavior 0 — pre-extraction characterization, signature inventory,
       immutable p99 baseline, and CI comparison gate.
 - [x] Behavior 1 — Snowflake argv analysis behind `AnalyzeArgs`.
-- [ ] Behavior 2 — pack-owned resolved SQL report interpretation.
+- [x] Behavior 2 — pack-owned resolved SQL report interpretation.
 - [ ] Behavior 3 — evaluator outcome mapping and old policy removal.
 - [ ] Behavior 4 — hook E2E, cross-platform, full-suite, and performance closure.
 

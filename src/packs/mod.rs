@@ -68,6 +68,50 @@ pub(crate) trait AnalyzeArgs {
     fn analyze_args<'args>(&self, args: &'args [String]) -> Self::Analysis<'args>;
 }
 
+/// Maximum length for match previews, measured in Unicode scalar values.
+pub(crate) const MAX_MATCH_PREVIEW_CHARS: usize = 80;
+
+/// Extract a bounded, UTF-8-safe preview for a byte range.
+///
+/// Out-of-bounds offsets are clamped. Offsets inside a multi-byte character
+/// snap inward so malformed source maps cannot panic preview rendering.
+pub(crate) fn extract_match_preview(text: &str, span: std::ops::Range<usize>) -> String {
+    let start = span.start.min(text.len());
+    let end = span.end.min(text.len());
+    if start >= end {
+        return String::new();
+    }
+
+    let safe_start = if text.is_char_boundary(start) {
+        start
+    } else {
+        (start + 1..=text.len())
+            .find(|&index| text.is_char_boundary(index))
+            .unwrap_or(text.len())
+    };
+    let safe_end = if text.is_char_boundary(end) {
+        end
+    } else {
+        (0..end)
+            .rfind(|&index| text.is_char_boundary(index))
+            .unwrap_or(0)
+    };
+    if safe_start >= safe_end {
+        return String::new();
+    }
+
+    truncate_match_preview(&text[safe_start..safe_end])
+}
+
+fn truncate_match_preview(text: &str) -> String {
+    if text.chars().count() <= MAX_MATCH_PREVIEW_CHARS {
+        return text.to_string();
+    }
+    let truncate_at = MAX_MATCH_PREVIEW_CHARS.saturating_sub(3);
+    let truncated: String = text.chars().take(truncate_at).collect();
+    format!("{truncated}...")
+}
+
 /// Severity level for destructive patterns.
 ///
 /// Severity determines the default decision mode and allowlisting behavior:

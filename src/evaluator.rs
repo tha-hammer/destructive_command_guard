@@ -56,7 +56,7 @@ use crate::normalize::{
 };
 use crate::packs::database::snowflake_analyzer::SnowflakeAnalyzer;
 use crate::packs::{
-    AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
+    AnalyzeArgs, PatternSuggestion, REGISTRY, extract_match_preview, pack_aware_quick_reject,
     pack_aware_quick_reject_with_normalized,
 };
 use crate::pending_exceptions::AllowOnceStore;
@@ -81,72 +81,6 @@ const fn ast_severity_to_pack_severity(s: crate::ast_matcher::Severity) -> crate
         crate::ast_matcher::Severity::High => crate::packs::Severity::High,
         crate::ast_matcher::Severity::Medium => crate::packs::Severity::Medium,
         crate::ast_matcher::Severity::Low => crate::packs::Severity::Low,
-    }
-}
-
-/// Maximum length for match text preview (in characters, not bytes).
-const MAX_PREVIEW_CHARS: usize = 80;
-
-/// Extract a UTF-8 safe preview of the matched text from a command.
-///
-/// The preview is truncated to `MAX_PREVIEW_CHARS` characters if too long,
-/// with "..." appended to indicate truncation.
-///
-/// If the byte offsets fall in the middle of a multi-byte UTF-8 character,
-/// we snap to the nearest valid character boundary to avoid panics.
-fn extract_match_preview(command: &str, span: &MatchSpan) -> String {
-    // Ensure byte offsets are within bounds
-    let start = span.start.min(command.len());
-    let end = span.end.min(command.len());
-
-    if start >= end {
-        return String::new();
-    }
-
-    // Snap to valid UTF-8 character boundaries to avoid panics.
-    // If start is not at a boundary, move forward to the next boundary.
-    // If end is not at a boundary, move backward to the previous boundary.
-    let safe_start = if command.is_char_boundary(start) {
-        start
-    } else {
-        // Find the next character boundary
-        (start + 1..=command.len())
-            .find(|&i| command.is_char_boundary(i))
-            .unwrap_or(command.len())
-    };
-
-    let safe_end = if command.is_char_boundary(end) {
-        end
-    } else {
-        // Find the previous character boundary
-        (0..end)
-            .rfind(|&i| command.is_char_boundary(i))
-            .unwrap_or(0)
-    };
-
-    if safe_start >= safe_end {
-        return String::new();
-    }
-
-    // Now safe to slice (boundaries are guaranteed valid)
-    let matched = &command[safe_start..safe_end];
-
-    // Truncate to MAX_PREVIEW_CHARS characters (UTF-8 safe)
-    truncate_preview(matched, MAX_PREVIEW_CHARS)
-}
-
-/// Truncate a string to at most `max_chars` characters, UTF-8 safe.
-///
-/// If truncation occurs, appends "..." to indicate more content exists.
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let char_count = text.chars().count();
-    if char_count <= max_chars {
-        text.to_string()
-    } else {
-        // Leave room for "..."
-        let truncate_at = max_chars.saturating_sub(3);
-        let truncated: String = text.chars().take(truncate_at).collect();
-        format!("{truncated}...")
     }
 }
 
@@ -632,7 +566,7 @@ impl EvaluationResult {
     #[inline]
     #[must_use]
     pub fn denied_by_legacy_with_span(reason: &str, command: &str, span: MatchSpan) -> Self {
-        let preview = extract_match_preview(command, &span);
+        let preview = extract_match_preview(command, span.start..span.end);
         Self {
             decision: EvaluationDecision::Deny,
             pattern_info: Some(PatternMatch {
@@ -695,7 +629,7 @@ impl EvaluationResult {
         command: &str,
         span: MatchSpan,
     ) -> Self {
-        let preview = extract_match_preview(command, &span);
+        let preview = extract_match_preview(command, span.start..span.end);
         Self {
             decision: EvaluationDecision::Deny,
             pattern_info: Some(PatternMatch {
@@ -768,7 +702,7 @@ impl EvaluationResult {
         command: &str,
         span: MatchSpan,
     ) -> Self {
-        let preview = extract_match_preview(command, &span);
+        let preview = extract_match_preview(command, span.start..span.end);
         Self {
             decision: EvaluationDecision::Deny,
             pattern_info: Some(PatternMatch {
@@ -12230,7 +12164,8 @@ fn evaluate_indirect_payload_patterns(
                 start: finding.statement_span.start,
                 end: finding.statement_span.end,
             };
-            let preview = extract_match_preview(payload, &span).replace(['\r', '\n'], " ");
+            let preview =
+                extract_match_preview(payload, span.start..span.end).replace(['\r', '\n'], " ");
             summaries.push(format!(
                 "- bytes {}..{} `{pattern_name}`{status}: {preview}",
                 finding.statement_span.start, finding.statement_span.end
@@ -12294,7 +12229,10 @@ fn evaluate_indirect_payload_patterns(
                 start: finding.statement_span.start,
                 end: finding.statement_span.end,
             };
-            info.matched_text_preview = Some(extract_match_preview(payload, &primary_span));
+            info.matched_text_preview = Some(extract_match_preview(
+                payload,
+                primary_span.start..primary_span.end,
+            ));
             info.explanation = Some(format!(
                 "{}\n\nSnowflake semantic analysis found {} guarded statement(s) in source order; {} still require approval:\n{}",
                 pattern.explanation.unwrap_or(pattern.reason),
@@ -13074,9 +13012,11 @@ fn evaluate_packs_with_allowlists_at_depth(
                     });
                     let preview = mapped_span
                         .as_ref()
-                        .map(|span| extract_match_preview(original_command, span))
+                        .map(|span| extract_match_preview(original_command, span.start..span.end))
                         .or_else(|| {
-                            span.map(|span| extract_match_preview(command_for_packs, &span))
+                            span.map(|span| {
+                                extract_match_preview(command_for_packs, span.start..span.end)
+                            })
                         });
                     first_allowlist_hit = Some((
                         PatternMatch {
@@ -13969,17 +13909,11 @@ fn evaluate_core_filesystem_pack(
                     .and_then(|span| map_span_with_offset(span, normalized_offset, original_len));
                 let preview = mapped_span
                     .as_ref()
-                    .map(|span| extract_match_preview(original_command, span))
+                    .map(|span| extract_match_preview(original_command, span.start..span.end))
                     .or_else(|| {
-                        hit.span.as_ref().map(|span| {
-                            extract_match_preview(
-                                segment,
-                                &MatchSpan {
-                                    start: span.start,
-                                    end: span.end,
-                                },
-                            )
-                        })
+                        hit.span
+                            .as_ref()
+                            .map(|span| extract_match_preview(segment, span.start..span.end))
                     });
 
                 if let Some(allow_hit) =
@@ -14236,14 +14170,12 @@ fn evaluate_pack_destructive_patterns(
                     .and_then(|span| map_span_with_offset(*span, normalized_offset, original_len));
                 let preview = mapped_span
                     .as_ref()
-                    .map(|span| extract_match_preview(original_command, span))
+                    .map(|span| extract_match_preview(original_command, span.start..span.end))
                     .or_else(|| {
                         matched_span.as_ref().map(|span| {
-                            let slice_span = MatchSpan {
-                                start: span.start.saturating_sub(slice_offset),
-                                end: span.end.saturating_sub(slice_offset),
-                            };
-                            extract_match_preview(command_slice, &slice_span)
+                            let start = span.start.saturating_sub(slice_offset);
+                            let end = span.end.saturating_sub(slice_offset);
+                            extract_match_preview(command_slice, start..end)
                         })
                     });
                 *first_allowlist_hit = Some((
@@ -14793,8 +14725,10 @@ fn evaluate_heredoc(
                                     };
                                     if mapped.end <= command.len() {
                                         info.matched_span = Some(mapped);
-                                        info.matched_text_preview =
-                                            Some(extract_match_preview(command, &mapped));
+                                        info.matched_text_preview = Some(extract_match_preview(
+                                            command,
+                                            mapped.start..mapped.end,
+                                        ));
                                     } else {
                                         info.matched_span = None;
                                     }
@@ -18533,30 +18467,20 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn truncate_preview_handles_utf8_safely() {
-        // ASCII string
+    fn shared_preview_owner_truncates_utf8_safely() {
         let short = "hello";
-        assert_eq!(super::truncate_preview(short, 10), "hello");
+        assert_eq!(super::extract_match_preview(short, 0..short.len()), "hello");
 
-        // Exactly at limit
-        let exact = "hello";
-        assert_eq!(super::truncate_preview(exact, 5), "hello");
+        let exact = "x".repeat(crate::packs::MAX_MATCH_PREVIEW_CHARS);
+        assert_eq!(super::extract_match_preview(&exact, 0..exact.len()), exact);
 
-        // Over limit, needs truncation
-        let long = "hello world";
-        assert_eq!(super::truncate_preview(long, 8), "hello...");
-
-        // UTF-8 multibyte characters (should not break in middle of char)
-        let japanese = "こんにちは世界"; // 7 chars, 21 bytes
-        let truncated = super::truncate_preview(japanese, 5);
+        let japanese = "日".repeat(crate::packs::MAX_MATCH_PREVIEW_CHARS + 1);
+        let truncated = super::extract_match_preview(&japanese, 0..japanese.len());
         assert!(truncated.ends_with("..."));
-        // Should have 2 chars + "..."
-        assert_eq!(truncated, "こん...");
-
-        // Emoji
-        let emoji = "🔥🔥🔥🔥🔥"; // 5 emoji, 20 bytes
-        let truncated_emoji = super::truncate_preview(emoji, 3);
-        assert_eq!(truncated_emoji, "..."); // 0 chars + "..." since 3-3=0
+        assert_eq!(
+            truncated.chars().count(),
+            crate::packs::MAX_MATCH_PREVIEW_CHARS
+        );
     }
 
     #[test]
@@ -18565,11 +18489,17 @@ mod tests {
 
         // Normal span
         let span = super::MatchSpan { start: 0, end: 2 };
-        assert_eq!(super::extract_match_preview(cmd, &span), "rm");
+        assert_eq!(
+            super::extract_match_preview(cmd, span.start..span.end),
+            "rm"
+        );
 
         // Span at end
         let span_end = super::MatchSpan { start: 7, end: 17 };
-        assert_eq!(super::extract_match_preview(cmd, &span_end), "/important");
+        assert_eq!(
+            super::extract_match_preview(cmd, span_end.start..span_end.end),
+            "/important"
+        );
 
         // Span beyond bounds (should clamp)
         let span_overflow = super::MatchSpan {
@@ -18577,7 +18507,7 @@ mod tests {
             end: 1000,
         };
         assert_eq!(
-            super::extract_match_preview(cmd, &span_overflow),
+            super::extract_match_preview(cmd, span_overflow.start..span_overflow.end),
             "rm -rf /important"
         );
 
@@ -18586,7 +18516,10 @@ mod tests {
             start: 100,
             end: 50,
         };
-        assert_eq!(super::extract_match_preview(cmd, &span_invalid), "");
+        assert_eq!(
+            super::extract_match_preview(cmd, span_invalid.start..span_invalid.end),
+            ""
+        );
     }
 
     #[test]
@@ -18596,27 +18529,42 @@ mod tests {
 
         // Valid boundaries (0, 3, 6, 9 are all valid)
         let valid_span = super::MatchSpan { start: 0, end: 3 };
-        assert_eq!(super::extract_match_preview(cmd, &valid_span), "日");
+        assert_eq!(
+            super::extract_match_preview(cmd, valid_span.start..valid_span.end),
+            "日"
+        );
 
         // Invalid start boundary (byte 1 is middle of first char)
         // Should snap forward to byte 3 (start of second char)
         let invalid_start = super::MatchSpan { start: 1, end: 6 };
-        assert_eq!(super::extract_match_preview(cmd, &invalid_start), "本");
+        assert_eq!(
+            super::extract_match_preview(cmd, invalid_start.start..invalid_start.end),
+            "本"
+        );
 
         // Invalid end boundary (byte 4 is middle of second char)
         // Should snap backward to byte 3 (end of first char)
         let invalid_end = super::MatchSpan { start: 0, end: 4 };
-        assert_eq!(super::extract_match_preview(cmd, &invalid_end), "日");
+        assert_eq!(
+            super::extract_match_preview(cmd, invalid_end.start..invalid_end.end),
+            "日"
+        );
 
         // Both boundaries invalid - should still not panic
         let both_invalid = super::MatchSpan { start: 1, end: 4 };
         // start snaps to 3, end snaps to 3, so start >= end -> empty
-        assert_eq!(super::extract_match_preview(cmd, &both_invalid), "");
+        assert_eq!(
+            super::extract_match_preview(cmd, both_invalid.start..both_invalid.end),
+            ""
+        );
 
         // Span entirely within a character (start=1, end=2)
         // Both snap to boundaries, resulting in empty
         let within_char = super::MatchSpan { start: 1, end: 2 };
-        assert_eq!(super::extract_match_preview(cmd, &within_char), "");
+        assert_eq!(
+            super::extract_match_preview(cmd, within_char.start..within_char.end),
+            ""
+        );
     }
 
     #[test]
