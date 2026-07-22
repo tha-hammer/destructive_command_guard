@@ -89,11 +89,11 @@ pub(crate) enum HostArgsAnalysis<'args> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostPayload<'args> {
     /// Words following PowerShell's `-Command` selector.
-    PowerShellCommand { words: &'args [String] },
+    PowerShellWords { words: &'args [String] },
     /// The single token following PowerShell's `-EncodedCommand` selector.
-    PowerShellEncodedCommand { encoded: &'args str },
+    PowerShellEncoded { encoded: &'args str },
     /// Words following cmd's `/c` or `/k` selector.
-    CmdCommand {
+    CmdWords {
         words: &'args [String],
         keep_open: bool,
     },
@@ -281,7 +281,7 @@ impl AnalyzeArgs for PowerShellHostAnalyzer {
                             "PowerShell -Command - executes commands read dynamically from stdin",
                         ));
                     }
-                    return HostArgsAnalysis::Verified(HostPayload::PowerShellCommand { words });
+                    return HostArgsAnalysis::Verified(HostPayload::PowerShellWords { words });
                 }
                 PowerShellHostOption::EncodedCommand => {
                     let Some(encoded) = args.get(index + 1) else {
@@ -289,9 +289,7 @@ impl AnalyzeArgs for PowerShellHostAnalyzer {
                             "PowerShell -EncodedCommand has no payload",
                         ));
                     };
-                    return HostArgsAnalysis::Verified(HostPayload::PowerShellEncodedCommand {
-                        encoded,
-                    });
+                    return HostArgsAnalysis::Verified(HostPayload::PowerShellEncoded { encoded });
                 }
                 PowerShellHostOption::NoValue => index += 1,
                 PowerShellHostOption::Value => {
@@ -336,7 +334,7 @@ impl AnalyzeArgs for CmdHostAnalyzer {
                         "cmd {option} has no statically inspectable payload"
                     )));
                 };
-                return HostArgsAnalysis::Verified(HostPayload::CmdCommand {
+                return HostArgsAnalysis::Verified(HostPayload::CmdWords {
                     words,
                     keep_open: option == "/k",
                 });
@@ -514,11 +512,11 @@ fn cmd_payload_is_dynamic(command: &str) -> bool {
     false
 }
 
-fn validate_launcher_payload<'src>(
-    command: Cow<'src, str>,
+fn validate_launcher_payload(
+    command: Cow<'_, str>,
     dialect: ShellDialect,
     max_payload_bytes: usize,
-) -> Result<Cow<'src, str>, String> {
+) -> Result<Cow<'_, str>, String> {
     let command = match command {
         Cow::Borrowed(value) => Cow::Borrowed(value.trim()),
         Cow::Owned(value) => Cow::Owned(value.trim().to_string()),
@@ -616,7 +614,7 @@ fn parse_powershell_launcher<'src>(
         HostArgsAnalysis::ApplicableButUnverified(reason) => {
             LauncherParse::Unverified(Cow::Owned(reason.into_owned()))
         }
-        HostArgsAnalysis::Verified(HostPayload::PowerShellCommand { words: payload }) => {
+        HostArgsAnalysis::Verified(HostPayload::PowerShellWords { words: payload }) => {
             let mut command = payload.join(" ");
             if raw_payload_start.is_some_and(|start| {
                 raw_payload_is_outer_powershell_script_block(words, start, outer_dialect)
@@ -637,7 +635,7 @@ fn parse_powershell_launcher<'src>(
                 Err(reason) => LauncherParse::Unverified(Cow::Owned(reason)),
             }
         }
-        HostArgsAnalysis::Verified(HostPayload::PowerShellEncodedCommand { encoded }) => {
+        HostArgsAnalysis::Verified(HostPayload::PowerShellEncoded { encoded }) => {
             match decode_powershell_encoded_payload(encoded, max_payload_bytes) {
                 Ok(source) => LauncherParse::Envelope(envelope(
                     Cow::Owned(source),
@@ -648,7 +646,7 @@ fn parse_powershell_launcher<'src>(
                 Err(reason) => LauncherParse::Unverified(Cow::Owned(reason)),
             }
         }
-        HostArgsAnalysis::Verified(HostPayload::CmdCommand { .. }) => LauncherParse::NotLauncher,
+        HostArgsAnalysis::Verified(HostPayload::CmdWords { .. }) => LauncherParse::NotLauncher,
     }
 }
 
@@ -664,7 +662,7 @@ fn parse_cmd_launcher<'src>(
         HostArgsAnalysis::ApplicableButUnverified(reason) => {
             LauncherParse::Unverified(Cow::Owned(reason.into_owned()))
         }
-        HostArgsAnalysis::Verified(HostPayload::CmdCommand { words, keep_open }) => {
+        HostArgsAnalysis::Verified(HostPayload::CmdWords { words, keep_open }) => {
             match validate_launcher_payload(
                 Cow::Owned(words.join(" ")),
                 ShellDialect::Cmd,
@@ -680,17 +678,17 @@ fn parse_cmd_launcher<'src>(
             }
         }
         HostArgsAnalysis::Verified(
-            HostPayload::PowerShellCommand { .. } | HostPayload::PowerShellEncodedCommand { .. },
+            HostPayload::PowerShellWords { .. } | HostPayload::PowerShellEncoded { .. },
         ) => LauncherParse::NotLauncher,
     }
 }
 
-fn parse_windows_launcher_segment<'src>(
-    segment: &'src str,
+fn parse_windows_launcher_segment(
+    segment: &str,
     outer_dialect: ShellDialect,
     max_payload_bytes: usize,
     origin: Range<usize>,
-) -> LauncherParse<'src> {
+) -> LauncherParse<'_> {
     let segment = segment.trim();
     let segment = segment
         .strip_prefix('&')
@@ -787,9 +785,13 @@ fn parse_windows_launcher_segment<'src>(
     }
 }
 
-fn segment_origin(command: &str, segment: &str, search_start: usize) -> Range<usize> {
-    let relative = command[search_start..].find(segment).unwrap_or(0);
-    let start = search_start + relative;
+fn segment_origin(command: &str, segment: &str) -> Range<usize> {
+    let command_start = command.as_ptr() as usize;
+    let segment_start = segment.as_ptr() as usize;
+    let start = segment_start
+        .checked_sub(command_start)
+        .filter(|start| start.saturating_add(segment.len()) <= command.len())
+        .unwrap_or_else(|| command.find(segment).unwrap_or(0));
     start..start + segment.len()
 }
 
@@ -812,11 +814,9 @@ pub(crate) fn analyze_windows_launchers(
     };
     let mut envelopes = Vec::new();
     let mut all_segments_are_envelopes = !segments.is_empty();
-    let mut search_start = 0usize;
 
     for segment in segments {
-        let origin = segment_origin(command, segment, search_start);
-        search_start = origin.end;
+        let origin = segment_origin(command, segment);
         let mut segment_envelopes = Vec::new();
         let mut unverified = None;
         for &candidate in candidate_dialects {
@@ -883,7 +883,7 @@ mod tests {
         let analyzer = PowerShellHostAnalyzer;
 
         assert_analyze_args(&analyzer, &args);
-        let HostArgsAnalysis::Verified(HostPayload::PowerShellCommand { words }) =
+        let HostArgsAnalysis::Verified(HostPayload::PowerShellWords { words }) =
             analyzer.analyze_args(&args)
         else {
             panic!("expected a statically classified -Command payload");
@@ -902,7 +902,7 @@ mod tests {
             "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAdAByAGUAZQA=",
         ]);
 
-        let HostArgsAnalysis::Verified(HostPayload::PowerShellEncodedCommand { encoded }) =
+        let HostArgsAnalysis::Verified(HostPayload::PowerShellEncoded { encoded }) =
             PowerShellHostAnalyzer.analyze_args(&args)
         else {
             panic!("expected an encoded-command fact");
@@ -934,7 +934,7 @@ mod tests {
         let analyzer = CmdHostAnalyzer;
 
         assert_analyze_args(&analyzer, &args);
-        let HostArgsAnalysis::Verified(HostPayload::CmdCommand { words, keep_open }) =
+        let HostArgsAnalysis::Verified(HostPayload::CmdWords { words, keep_open }) =
             analyzer.analyze_args(&args)
         else {
             panic!("expected a statically classified /c payload");
@@ -950,7 +950,7 @@ mod tests {
         let args = argv(&["/v:on", "/k", "echo", "ready"]);
         assert!(matches!(
             CmdHostAnalyzer.analyze_args(&args),
-            HostArgsAnalysis::Verified(HostPayload::CmdCommand {
+            HostArgsAnalysis::Verified(HostPayload::CmdWords {
                 keep_open: true,
                 ..
             })
@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn launcher_discovery_recognizes_basenames_call_operators_and_multiple_segments() {
         let command =
-            r#"& 'C:\Windows\System32\pwsh.exe' -Command Remove-Item; cmd.exe /c rd /s tree"#;
+            r"& 'C:\Windows\System32\pwsh.exe' -Command Remove-Item; cmd.exe /c rd /s tree";
         let LauncherAnalysis::Verified {
             envelopes,
             all_segments_are_envelopes,
