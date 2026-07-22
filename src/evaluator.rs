@@ -4278,15 +4278,76 @@ fn restore_powershell_here_string_substitution_text<'a>(
 
 fn collect_executable_text_sinks(command: &str, dialect: ShellDialect) -> Vec<ExecutableTextSink> {
     let mut sinks = Vec::new();
-    if matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown) {
-        collect_posix_eval_sinks(command, &mut sinks);
-        collect_posix_pipeline_shell_sinks(command, &mut sinks);
-    }
     if matches!(dialect, ShellDialect::PowerShell | ShellDialect::Unknown) {
         collect_powershell_iex_sinks(command, &mut sinks);
         collect_powershell_scriptblock_sinks(command, &mut sinks);
     }
     sinks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_executable_text_source(
+    source: &str,
+    dialect: ShellDialect,
+    context: &str,
+    automated_stdin: bool,
+    nested_command_depth: usize,
+    enabled_keywords: &[&str],
+    ordered_packs: &[String],
+    keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
+    compiled_overrides: &crate::config::CompiledOverrides,
+    allowlists: &LayeredAllowlist,
+    heredoc_settings: &crate::config::HeredocSettings,
+    allow_once_audit: Option<&crate::pending_exceptions::AllowOnceAuditConfig<'_>>,
+    project_path: Option<&Path>,
+    deadline: Option<&Deadline>,
+    first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
+) -> Option<EvaluationResult> {
+    if nested_command_depth >= MAX_EMBEDDED_SHELL_DEPTH
+        || source.len() > heredoc_settings.limits.max_body_bytes
+    {
+        return Some(EvaluationResult::denied_by_legacy(
+            "executable text source exceeds dcg's bounded static-analysis limit",
+        ));
+    }
+    let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
+        source,
+        enabled_keywords,
+        ordered_packs,
+        keyword_index,
+        compiled_overrides,
+        allowlists,
+        heredoc_settings,
+        allow_once_audit,
+        project_path,
+        deadline,
+        dialect,
+        nested_command_depth + 1,
+        automated_stdin,
+    );
+    if result.skipped_due_to_budget {
+        return Some(EvaluationResult::denied_by_legacy(
+            "executable text source analysis exceeded dcg's deadline",
+        ));
+    }
+    if result.is_denied() {
+        if let Some(info) = result.pattern_info.as_mut() {
+            info.reason = format!("{context}: {}", info.reason);
+            info.matched_span = None;
+            info.matched_text_preview = None;
+        }
+        return Some(result);
+    }
+    if first_allowlist_hit.is_none() {
+        if let Some(allowlist_override) = result.allowlist_override.take() {
+            let mut matched = allowlist_override.matched;
+            matched.matched_span = None;
+            matched.matched_text_preview = None;
+            *first_allowlist_hit =
+                Some((matched, allowlist_override.layer, allowlist_override.reason));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4306,6 +4367,59 @@ fn evaluate_executable_text_sinks(
     first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
     inherited_automated_stdin: bool,
 ) -> Option<EvaluationResult> {
+    let max_payload_bytes = heredoc_settings
+        .limits
+        .max_body_bytes
+        .min(MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES);
+    let core_analysis = crate::packs::core::shell_source_analyzer::ShellSourceAnalyzer
+        .collect_executable_sources(
+            command,
+            shell_dialect,
+            max_payload_bytes,
+            inherited_automated_stdin,
+        );
+    let core_facts = match core_analysis {
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::NotApplicable => Vec::new(),
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::Facts(facts) => facts,
+    };
+    for fact in core_facts {
+        let source = match fact {
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Unverified(diagnostic) => {
+                debug_assert_eq!(
+                    diagnostic.origin,
+                    crate::packs::core::shell_source_analyzer::AnalyzerOrigin::CoreExecutableSource
+                );
+                debug_assert!(diagnostic.source_span.is_some());
+                return Some(EvaluationResult::denied_by_legacy(
+                    diagnostic.reason.as_ref(),
+                ));
+            }
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Source(source) => source,
+        };
+        debug_assert!(command.get(source.origin.clone()).is_some());
+        debug_assert_eq!(source.nested_source_origin, 0..source.source.len());
+        let terminal = evaluate_executable_text_source(
+            source.source.as_ref(),
+            source.dialect,
+            source.context.as_ref(),
+            source.automated_stdin,
+            nested_command_depth,
+            enabled_keywords,
+            ordered_packs,
+            keyword_index,
+            compiled_overrides,
+            allowlists,
+            heredoc_settings,
+            allow_once_audit,
+            project_path,
+            deadline,
+            first_allowlist_hit,
+        );
+        if terminal.is_some() {
+            return terminal;
+        }
+    }
+
     let sinks = collect_executable_text_sinks(command, shell_dialect);
     for sink in sinks {
         let (source, dialect, context) = match sink {
@@ -4318,15 +4432,12 @@ fn evaluate_executable_text_sinks(
                 context,
             } => (source, dialect, context),
         };
-        if nested_command_depth >= MAX_EMBEDDED_SHELL_DEPTH
-            || source.len() > heredoc_settings.limits.max_body_bytes
-        {
-            return Some(EvaluationResult::denied_by_legacy(
-                "executable text source exceeds dcg's bounded static-analysis limit",
-            ));
-        }
-        let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
+        let terminal = evaluate_executable_text_source(
             &source,
+            dialect,
+            context,
+            inherited_automated_stdin,
+            nested_command_depth,
             enabled_keywords,
             ordered_packs,
             keyword_index,
@@ -4336,31 +4447,10 @@ fn evaluate_executable_text_sinks(
             allow_once_audit,
             project_path,
             deadline,
-            dialect,
-            nested_command_depth + 1,
-            inherited_automated_stdin,
+            first_allowlist_hit,
         );
-        if result.skipped_due_to_budget {
-            return Some(EvaluationResult::denied_by_legacy(
-                "executable text source analysis exceeded dcg's deadline",
-            ));
-        }
-        if result.is_denied() {
-            if let Some(info) = result.pattern_info.as_mut() {
-                info.reason = format!("{context}: {}", info.reason);
-                info.matched_span = None;
-                info.matched_text_preview = None;
-            }
-            return Some(result);
-        }
-        if first_allowlist_hit.is_none() {
-            if let Some(allowlist_override) = result.allowlist_override.take() {
-                let mut matched = allowlist_override.matched;
-                matched.matched_span = None;
-                matched.matched_text_preview = None;
-                *first_allowlist_hit =
-                    Some((matched, allowlist_override.layer, allowlist_override.reason));
-            }
+        if terminal.is_some() {
+            return terminal;
         }
     }
     None

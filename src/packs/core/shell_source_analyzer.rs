@@ -5,8 +5,11 @@ use crate::normalize::{
     tokenize_for_shell_dialect,
 };
 use crate::packs::{AnalyzeArgs, split_command_segments_in_dialect};
+use ast_grep_core::{AstGrep, Doc};
+use ast_grep_language::SupportLang;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::PathBuf;
 
 /// Analyzer operation that produced a POSIX shell-source diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,6 +433,566 @@ impl ShellSourceAnalyzer {
             CoreShellAnalysis::NotApplicable
         } else {
             CoreShellAnalysis::Facts(facts)
+        }
+    }
+
+    /// Collect static `eval` and POSIX pipeline-shell sources without recursion.
+    #[must_use]
+    pub(crate) fn collect_executable_sources<'src>(
+        &self,
+        command: &'src str,
+        outer_dialect: ShellDialect,
+        max_payload_bytes: usize,
+        inherited_automated_stdin: bool,
+    ) -> CoreShellAnalysis<'src> {
+        if !matches!(outer_dialect, ShellDialect::Posix | ShellDialect::Unknown) {
+            return CoreShellAnalysis::NotApplicable;
+        }
+
+        let mut facts = Vec::new();
+        collect_posix_eval_sources(
+            command,
+            max_payload_bytes,
+            inherited_automated_stdin,
+            &mut facts,
+        );
+        collect_posix_pipeline_shell_sources(
+            command,
+            max_payload_bytes,
+            inherited_automated_stdin,
+            &mut facts,
+        );
+        if facts.is_empty() {
+            CoreShellAnalysis::NotApplicable
+        } else {
+            CoreShellAnalysis::Facts(facts)
+        }
+    }
+}
+
+const MAX_EXECUTABLE_TEXT_SOURCES: usize = 32;
+const MAX_STATIC_SHELL_SOURCE_TERMS: usize = 128;
+
+fn source_fact<'src>(
+    source: String,
+    context: &'static str,
+    automated_stdin: bool,
+    origin: Range<usize>,
+    max_payload_bytes: usize,
+) -> CoreShellFact<'src> {
+    if source.len() > max_payload_bytes {
+        return diagnostic_fact(
+            "executable text source exceeds dcg's bounded static-analysis limit",
+            origin,
+        );
+    }
+    let nested_source_origin = 0..source.len();
+    CoreShellFact::Source(NestedShellSource {
+        source: Cow::Owned(source),
+        dialect: ShellDialect::Posix,
+        context: Cow::Borrowed(context),
+        automated_stdin,
+        origin,
+        nested_source_origin,
+    })
+}
+
+fn diagnostic_fact<'src>(reason: &'static str, origin: Range<usize>) -> CoreShellFact<'src> {
+    CoreShellFact::Unverified(ShellSourceDiagnostic {
+        origin: AnalyzerOrigin::CoreExecutableSource,
+        reason: Cow::Borrowed(reason),
+        source_span: Some(origin),
+    })
+}
+
+fn push_bounded_fact<'src>(facts: &mut Vec<CoreShellFact<'src>>, fact: CoreShellFact<'src>) {
+    if facts.len() < MAX_EXECUTABLE_TEXT_SOURCES {
+        if !facts.contains(&fact) {
+            facts.push(fact);
+        }
+        return;
+    }
+    if !facts.iter().any(|fact| {
+        matches!(
+            fact,
+            CoreShellFact::Unverified(diagnostic)
+                if diagnostic.reason
+                    == "command contains too many executable text sinks for bounded analysis"
+        )
+    }) {
+        facts.push(diagnostic_fact(
+            "command contains too many executable text sinks for bounded analysis",
+            0..0,
+        ));
+    }
+}
+
+fn posix_eval_word_has_dynamic_source(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    let mut single = false;
+    let mut double = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' if !single => {
+                chars.next();
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single && chars.peek() == Some(&'\'') => {
+                chars.next();
+                single = true;
+            }
+            '$' if !single && chars.peek() == Some(&'"') => {
+                chars.next();
+                double = true;
+            }
+            '$' | '`' if !single => return true,
+            '*' | '?' | '[' | '{' | '~' if !single && !double => return true,
+            '<' | '>' if !single && chars.peek() == Some(&'(') => return true,
+            _ => {}
+        }
+    }
+    single || double
+}
+
+fn static_posix_eval_source(argument_text: &str, max_payload_bytes: usize) -> Result<String, ()> {
+    if argument_text.len() > max_payload_bytes {
+        return Err(());
+    }
+    let tokens = tokenize_for_shell_dialect(argument_text, ShellDialect::Posix);
+    if tokens
+        .iter()
+        .any(|token| token.kind == NormalizeTokenKind::Separator)
+    {
+        return Err(());
+    }
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+    let mut words = Vec::new();
+    for token in tokens
+        .iter()
+        .filter(|token| token.kind == NormalizeTokenKind::Word)
+    {
+        if words.len() >= MAX_STATIC_SHELL_SOURCE_TERMS {
+            return Err(());
+        }
+        let raw = token.text(argument_text).ok_or(())?;
+        if posix_eval_word_has_dynamic_source(raw) {
+            return Err(());
+        }
+        words.push(
+            decoder
+                .decode(raw, ShellTokenRole::Syntax)
+                .ok_or(())?
+                .into_owned(),
+        );
+    }
+    Ok(words.join(" "))
+}
+
+fn collect_posix_eval_sources<'src>(
+    command: &'src str,
+    max_payload_bytes: usize,
+    inherited_automated_stdin: bool,
+    facts: &mut Vec<CoreShellFact<'src>>,
+) {
+    for segment in split_command_segments_in_dialect(command, ShellDialect::Posix) {
+        let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|token| token.kind == NormalizeTokenKind::Word)
+            .collect();
+        let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+        let mut index = 0usize;
+        while let Some(token) = words.get(index) {
+            let Some(raw) = token.text(segment) else {
+                break;
+            };
+            let Some(decoded) = decoder.decode(raw, ShellTokenRole::Syntax) else {
+                index += 1;
+                continue;
+            };
+            if crate::normalize::is_env_assignment(decoded.as_ref()) {
+                index += 1;
+                continue;
+            }
+            if matches!(decoded.as_ref(), "command" | "builtin") {
+                index += 1;
+            }
+            break;
+        }
+        let Some(token) = words.get(index) else {
+            continue;
+        };
+        let Some(raw_command) = token.text(segment) else {
+            continue;
+        };
+        let mut command_decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+        if command_decoder
+            .decode(raw_command, ShellTokenRole::Syntax)
+            .is_none_or(|decoded| decoded != "eval")
+        {
+            continue;
+        }
+        let origin = segment_origin(command, segment);
+        let arguments = segment
+            .get(token.byte_range.end..)
+            .map(str::trim)
+            .unwrap_or_default();
+        let fact = match static_posix_eval_source(arguments, max_payload_bytes) {
+            Ok(source) => source_fact(
+                source,
+                "POSIX eval executes an embedded shell command",
+                inherited_automated_stdin,
+                origin,
+                max_payload_bytes,
+            ),
+            Err(()) if arguments.len() > max_payload_bytes => diagnostic_fact(
+                "executable text source exceeds dcg's bounded static-analysis limit",
+                origin,
+            ),
+            Err(()) => diagnostic_fact(
+                "POSIX eval receives source that dcg cannot statically verify",
+                origin,
+            ),
+        };
+        push_bounded_fact(facts, fact);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProducerSource {
+    Static(String),
+    File(PathBuf),
+    Unverified,
+}
+
+fn command_tokens(command: &str) -> Option<(String, Vec<String>)> {
+    let stripped = strip_wrapper_prefixes(command);
+    let mut tokens = shell_words::split(stripped.normalized.as_ref()).ok()?;
+    while tokens.first().is_some_and(|token| {
+        crate::normalize::is_env_assignment(token) || matches!(token.as_str(), "command" | "exec")
+    }) {
+        tokens.remove(0);
+    }
+    let executable = tokens.first()?.rsplit('/').next()?.to_ascii_lowercase();
+    tokens.remove(0);
+    Some((executable, tokens))
+}
+
+fn contains_dynamic_shell_output(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut index = 0usize;
+    let mut single = false;
+    let mut double = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !single && index + 1 < bytes.len() => index += 2,
+            b'\'' if !double => {
+                single = !single;
+                index += 1;
+            }
+            b'"' if !single => {
+                double = !double;
+                index += 1;
+            }
+            byte if !single
+                && (matches!(byte, b'$' | b'`')
+                    || !double && matches!(byte, b'*' | b'?' | b'[' | b'{' | b'~')) =>
+            {
+                return true;
+            }
+            _ => index += 1,
+        }
+    }
+    single || double
+}
+
+fn decode_backslash_escapes(value: &str) -> Option<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            output.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let escaped = *chars.get(index)?;
+        match escaped {
+            'a' => output.push('\x07'),
+            'b' => output.push('\x08'),
+            'c' => break,
+            'e' | 'E' => output.push('\x1b'),
+            'f' => output.push('\x0c'),
+            'n' => output.push('\n'),
+            'r' => output.push('\r'),
+            't' => output.push('\t'),
+            'v' => output.push('\x0b'),
+            '\\' => output.push('\\'),
+            other => output.push(other),
+        }
+        index += 1;
+    }
+    Some(output)
+}
+
+fn render_literal_printf(args: &[String]) -> Option<String> {
+    let format = decode_backslash_escapes(args.first()?)?;
+    let values = &args[1..];
+    let mut output = String::new();
+    let mut value_index = 0usize;
+    loop {
+        let pass_start = value_index;
+        let mut chars = format.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character != '%' {
+                output.push(character);
+                continue;
+            }
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                output.push('%');
+                continue;
+            }
+            while chars.peek().is_some_and(|next| {
+                matches!(next, '-' | '+' | ' ' | '#' | '0') || next.is_ascii_digit() || *next == '.'
+            }) {
+                chars.next();
+            }
+            let conversion = chars.next()?;
+            let value = values.get(value_index).map_or("", String::as_str);
+            value_index = value_index.saturating_add(1);
+            match conversion {
+                's' => output.push_str(value),
+                'b' => output.push_str(&decode_backslash_escapes(value)?),
+                'c' => output.push(value.chars().next().unwrap_or('\0')),
+                _ => return None,
+            }
+        }
+        if value_index >= values.len() || value_index == pass_start {
+            break;
+        }
+    }
+    Some(output)
+}
+
+fn static_producer_source(command: &str) -> ProducerSource {
+    if contains_dynamic_shell_output(command) {
+        return ProducerSource::Unverified;
+    }
+    if split_command_segments_in_dialect(command, ShellDialect::Posix).len() != 1 {
+        return ProducerSource::Unverified;
+    }
+    let Some((executable, mut args)) = command_tokens(command) else {
+        return ProducerSource::Unverified;
+    };
+    match executable.as_str() {
+        "echo" => {
+            let mut decode_escapes = false;
+            while let Some(option) = args.first() {
+                let Some(flags) = option.strip_prefix('-') else {
+                    break;
+                };
+                if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'n' | 'e' | 'E')) {
+                    break;
+                }
+                for flag in flags.chars() {
+                    if flag == 'e' {
+                        decode_escapes = true;
+                    } else if flag == 'E' {
+                        decode_escapes = false;
+                    }
+                }
+                args.remove(0);
+            }
+            let output = args.join(" ");
+            if decode_escapes {
+                decode_backslash_escapes(&output)
+                    .map_or(ProducerSource::Unverified, ProducerSource::Static)
+            } else {
+                ProducerSource::Static(output)
+            }
+        }
+        "printf" => {
+            render_literal_printf(&args).map_or(ProducerSource::Unverified, ProducerSource::Static)
+        }
+        "cat" => {
+            let files: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+            if files.len() == 1 {
+                ProducerSource::File(PathBuf::from(files[0]))
+            } else {
+                ProducerSource::Unverified
+            }
+        }
+        _ => ProducerSource::Unverified,
+    }
+}
+
+fn is_literal_pipeline_passthrough(command: &str) -> bool {
+    command_tokens(command).is_some_and(|(executable, args)| executable == "cat" && args.is_empty())
+}
+
+fn has_explicit_stdin_redirect(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut index = 0usize;
+    let mut single = false;
+    let mut double = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !single && index + 1 < bytes.len() => index += 2,
+            b'\'' if !double => {
+                single = !single;
+                index += 1;
+            }
+            b'"' if !single => {
+                double = !double;
+                index += 1;
+            }
+            b'<' if !single && !double => return true,
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineShellInputMode {
+    ReadsStdin,
+    DoesNotReadStdin,
+    Unverified,
+}
+
+fn shell_input_mode(command: &str) -> Option<PipelineShellInputMode> {
+    let (executable, args) = command_tokens(command)?;
+    if !posix_inline_shell_name(&executable) {
+        return None;
+    }
+    let analysis = PosixShellHostAnalyzer.analyze_args(&args);
+    Some(match analysis {
+        PosixHostArgsAnalysis::ReadsStdin => PipelineShellInputMode::ReadsStdin,
+        PosixHostArgsAnalysis::ApplicableButUnverified(_) => PipelineShellInputMode::Unverified,
+        PosixHostArgsAnalysis::Inline { .. }
+        | PosixHostArgsAnalysis::ScriptOperand { .. }
+        | PosixHostArgsAnalysis::ExitOnly => PipelineShellInputMode::DoesNotReadStdin,
+    })
+}
+
+fn ast_contains_error<D: Doc>(root: ast_grep_core::Node<'_, D>) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind().as_ref() == "ERROR" {
+            return true;
+        }
+        pending.extend(node.children());
+    }
+    false
+}
+
+fn collect_posix_pipeline_shell_sources<'src>(
+    command: &'src str,
+    max_payload_bytes: usize,
+    inherited_automated_stdin: bool,
+    facts: &mut Vec<CoreShellFact<'src>>,
+) {
+    if !command.as_bytes().contains(&b'|') {
+        return;
+    }
+    let ast = AstGrep::new(command, SupportLang::Bash);
+    if ast_contains_error(ast.root()) {
+        return;
+    }
+    let mut pending = vec![ast.root()];
+    while let Some(node) = pending.pop() {
+        if node.kind().as_ref() == "pipeline" {
+            let mut pipeline_range = node.range();
+            if let Some(parent) = node.parent() {
+                let parent_wraps_pipeline = parent.kind().as_ref() == "redirected_statement"
+                    && parent
+                        .field("body")
+                        .is_some_and(|body| body.range() == pipeline_range);
+                if parent_wraps_pipeline && has_explicit_stdin_redirect(parent.text().as_ref()) {
+                    pipeline_range.end = parent.range().end;
+                }
+            }
+            let separators: Vec<_> = node
+                .children()
+                .filter(|child| matches!(child.kind().as_ref(), "|" | "|&"))
+                .map(|child| child.range())
+                .collect();
+            let mut stage_start = pipeline_range.start;
+            let mut stage_ranges = Vec::with_capacity(separators.len() + 1);
+            for separator in separators {
+                stage_ranges.push(stage_start..separator.start);
+                stage_start = separator.end;
+            }
+            stage_ranges.push(stage_start..pipeline_range.end);
+            let stages: Vec<_> = stage_ranges
+                .into_iter()
+                .filter_map(|range| {
+                    let raw = command.get(range.clone())?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let leading_bytes = raw.len() - raw.trim_start().len();
+                    let start = range.start + leading_bytes;
+                    Some((trimmed, start..start + trimmed.len()))
+                })
+                .collect();
+            for consumer_index in 1..stages.len() {
+                let (consumer, consumer_origin) = &stages[consumer_index];
+                if has_explicit_stdin_redirect(consumer) {
+                    continue;
+                }
+                let Some(mode) = shell_input_mode(consumer) else {
+                    continue;
+                };
+                match mode {
+                    PipelineShellInputMode::ReadsStdin => {
+                        let mut producer_index = consumer_index - 1;
+                        while producer_index > 0
+                            && is_literal_pipeline_passthrough(stages[producer_index].0)
+                        {
+                            producer_index -= 1;
+                        }
+                        let (producer, producer_origin) = &stages[producer_index];
+                        let fact = match static_producer_source(producer) {
+                            ProducerSource::Static(source) => source_fact(
+                                source,
+                                "POSIX shell executes source received from a pipeline",
+                                inherited_automated_stdin,
+                                producer_origin.clone(),
+                                max_payload_bytes,
+                            ),
+                            ProducerSource::File(path) => {
+                                let _ = path;
+                                diagnostic_fact(
+                                    "POSIX shell reads executable pipeline source from a file that dcg cannot verify without a race",
+                                    producer_origin.clone(),
+                                )
+                            }
+                            ProducerSource::Unverified => diagnostic_fact(
+                                "POSIX shell receives executable pipeline source that dcg cannot statically verify",
+                                producer_origin.clone(),
+                            ),
+                        };
+                        push_bounded_fact(facts, fact);
+                    }
+                    PipelineShellInputMode::Unverified => push_bounded_fact(
+                        facts,
+                        diagnostic_fact(
+                            "POSIX shell pipeline mode cannot be statically verified",
+                            consumer_origin.clone(),
+                        ),
+                    ),
+                    PipelineShellInputMode::DoesNotReadStdin => {}
+                }
+            }
+        }
+        pending.extend(node.children());
+        if facts.len() > MAX_EXECUTABLE_TEXT_SOURCES {
+            return;
         }
     }
 }
