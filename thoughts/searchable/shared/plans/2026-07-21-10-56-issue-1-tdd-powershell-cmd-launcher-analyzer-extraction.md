@@ -1832,6 +1832,45 @@ remain blocking.
   serial local PR slices. No Agent Mail MCP capability is available in this
   session; worktree isolation supplies the requested conflict boundary.
 
+### W2 implementation record (2026-07-22)
+
+- W2 started from the committed inventory at `cfac15e` with a pre-W2 evaluator
+  size of `22,419` lines. The completed refactor at `4f36420` leaves
+  `src/evaluator.rs` at `21,971` lines, a net movement of 448 lines into
+  `src/packs/core/shell_source_analyzer.rs`.
+- W2.1 followed separate Red (`650e1b1`), Green (`f74ca32`), and Refactor
+  (`7418c75`) commits. W2.2 followed separate Red (`4fcd100`), Green
+  (`2313023`), and Refactor (`4f36420`) commits.
+- The shared `AnalyzeArgs` contract was reused unchanged. The pure analyzer
+  suite, the obfuscated-inline closure, the executable-source closure, and the
+  cross-pack POSIX-pipeline closure passed before the migrated evaluator-local
+  grammar definitions were removed. The structural W2 grep then found those
+  definitions only in the pack-owned analyzer.
+- `cargo fmt --check`, `cargo check --all-targets`,
+  `cargo clippy --all-targets -- -D warnings`, and the full `cargo test` suite
+  passed. The full run covered 3,332 library tests plus every integration and
+  doc-test target. `./scripts/e2e_test.sh` passed all 356 cases.
+- The documented MinGW driver was absent from this host. The Windows GNU library
+  check nevertheless passed without repository changes by using the installed
+  Zig compiler as cc-rs's custom wrapper and disabling cc-rs target defaults;
+  the literal `x86_64-w64-mingw32-gcc` invocation remains environment-blocked.
+  The documented `pwsh` executable is also absent, so the PowerShell E2E harness
+  could not be launched locally.
+- `cargo bench --bench hook_latency` and
+  `cargo bench --bench heredoc_perf -- full_pipeline` both completed. The hook
+  medians were safe echo `5.1385 us`, safe git status `95.304 us`, denied rm-rf
+  `77.536 us`, and mixed-ten-command throughput `647.69 us`. Heredoc medians
+  were safe git `77.408 us`, dangerous git `97.775 us`, simple heredoc
+  `141.55 us`, inline Python `148.68 us`, and medium heredoc `3.8397 ms`.
+  These samples were collected while another worktree repeatedly compiled and
+  linked through the shared Cargo target; host load reached 45 and the medium
+  heredoc sample had 17 high-severe outliers. The mixed Criterion deltas are
+  therefore recorded as contention-tainted, not as an accepted fixed-SHA
+  performance comparison.
+- Agent Mail identity `HazyMarsh` held the W2 task claim and whole-file
+  reservations during implementation. Peers were notified in thread
+  `issue-1-w2`, including the two local toolchain gaps above.
+
 ## References
 
 - `docs/planning/PRD_ARCHITECTURE_CONSOLIDATION.md:43-68,169-184`
