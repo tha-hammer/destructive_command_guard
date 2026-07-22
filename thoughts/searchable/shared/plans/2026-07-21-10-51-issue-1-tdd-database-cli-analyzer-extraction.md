@@ -1681,6 +1681,73 @@ may remain, but no Mongo CLI or JavaScript grammar implementation may remain.
 - The allowlist control and both explicit disconnect proofs pass.
 - Structural and full verification gates pass.
 
+### PR D implementation and validation status
+
+PR D's behavior commits are `486a24b` (Red characterization), `7b31d5e`
+(pack-owned analyzers), and `96939ce` (evaluator rewiring). The Red commit records
+that temporarily disconnecting the Mongo argv dispatch and the Mongo IN3 scanner
+separately made the static nested-file closure fail in the expected
+allow-versus-deny direction before both seams were restored. The closure suite
+now also executes a file containing only dynamic `load(path)` through both
+`mongo` and `mongosh`, pinning the exact High-severity
+`database.mongodb:stdin-unverified` public result at the resolver-time scanner
+boundary rather than only at inline `--eval` analysis.
+
+The anchored evaluator-definition search is empty. The reverse audit shows the
+argv analyzer and complete JavaScript lexer private to
+`mongodb_analyzer`; the evaluator calls only `MongoCliAnalyzer` and the narrow
+crate-visible `scan_nested_references` helper. The resolver-time MongoDB arm is
+dispatch plus evaluator-owned generic mapping only. `src/evaluator.rs` fell from
+22,194 lines at immediate pre-PR-D `46a0906` to 21,751 lines at `96939ce`, with
+no forwarding wrapper or duplicate grammar left behind.
+
+The pure Mongo analyzer tests, Mongo allowlist/closure tests, regression corpus,
+Linux all-target check, clippy with warnings denied, full Rust suite and
+doctests, format, explicit current-binary 356-case e2e suite, direct analyzer
+diagnostic, `database_cli` Criterion group, and `full_pipeline` heredoc
+benchmark passed. The Mongo direct analyzer measured 192 ns/iteration inline,
+105 ns file, and 14 ns stdin over 250,000 iterations. Criterion's absolute
+Mongo medians were 120.63 us inline, 122.79 us legacy inline, 105.00 us file,
+and 164.63 us stdin, all below the 500 us fast-path budget. The full-pipeline
+medians were 91 us safe Git, 99 us destructive Git, 132 us simple heredoc,
+823 us inline Python, and 5.451 ms medium heredoc, all below the 20 ms budget.
+Criterion's local historical cache reported broad cross-suite variance, including
+unchanged pre-Mongo analyzers; the exact isolated pre/post binary gate below is
+the attribution check and passed every case.
+
+The native Windows GNU library cross-check was attempted. The Rust target is
+installed, but this host lacks `x86_64-w64-mingw32-gcc`; `pwsh` is also absent.
+The local Windows and PowerShell gates therefore remain explicitly deferred to
+CI without changing their requirements.
+
+The process comparison used isolated release builds of exact immediate pre-PR-D
+`46a0906` and current production commit `96939ce`. An initially copied current
+artifact was rejected before measurement because it was byte-identical to the
+baseline. The current binary was rebuilt under the distinct
+`/tmp/dcg-pr-d-current.PsQfQL/target` directory. The valid pair is
+`be341acbf73b4d724782c7138ae9f6545fa60d6e1fc9bc2c356a0ba387148863`
+(baseline, 26,799,952 bytes) versus
+`a0d5d620fd4680d5c4998a2a8e38d9a324a6d86e93e88c2d847d56dac924f628`
+(current, 26,800,208 bytes), with `cmp` returning 1. Neither temporary worktree
+nor its artifacts was removed.
+
+One quiescent-host run used 30 warmups and 2,500 randomized adjacent
+baseline/current pairs per case. The corrected harness gave only semantic
+prechecks 1,000 ms; measured invocations retained the hard 200 ms ceiling and
+the unchanged `post_p99 <= max(pre_p99 * 1.10, pre_p99 + 0.50 ms)` equation.
+All 19 database cases passed. MongoDB results were `mongo_file` 20.089 to
+20.486 ms (22.098 ms limit), `mongo_inline` 25.057 to 24.787 ms (27.563 ms),
+`mongo_legacy_inline` 23.739 to 24.074 ms (26.113 ms), and `mongo_stdin`
+20.893 to 20.999 ms (22.982 ms). The other 15 cases, including the prior
+tail-noise sentinels and `psql_stdin`, also passed. The artifacts are
+`target/perf/database-cli/46a0906-paired-pr-d-baseline.json`,
+`target/perf/database-cli/96939ce-pr-d-paired.json`, and
+`target/perf/database-cli/96939ce-pr-d-paired-comparison.md`.
+
+With behavioral, ownership, correctness, and unchanged performance gates green,
+PR D is closed and locally validated. No MongoDB production or performance
+follow-up is warranted.
+
 ---
 
 ## PR E — SQLite extraction
@@ -1753,6 +1820,103 @@ the exact pack scanner/callers and inspect the SQLite arm of
 - A follow-up tracks analyze-once/common-dispatch consolidation without changing
   this PR's call topology.
 - Structural and full verification gates pass.
+
+### PR E implementation and validation status
+
+PR E's behavior commits are `39bc219` (Red characterization), `0caba7c`
+(pack-owned analyzers), and `fdb7127` (evaluator rewiring). The Red commit covers
+empty, database-only, inline, `-cmd`, `-init`, static `.read`/`.rea`, stdin
+aliases, missing operands, unknown options, `--`, archive/help/version, nested
+closure, dynamic-unverified, and project-allowlist behavior. Temporarily
+disconnecting SQLite argv file dispatch made the static nested-file closure
+change from Deny to Allow; after restoration, independently disconnecting the
+SQLite IN3 scanner produced the same Deny-to-Allow failure. Both seams were
+restored and the focused closure returned green before production code moved.
+
+`SqliteCliAnalyzer` now owns the argv facts and the pack's narrow
+`scan_nested_references` helper owns `.read`/`.rea` syntax facts. The existing
+shared `AnalyzeArgs` GAT signature and `NestedReference` contract were not
+changed. The evaluator still owns pipeline provenance, SQLite shell-command
+recursion, dynamic-path validation, path resolution, filesystem I/O, traversal
+budgets, recursion, and terminal result construction. The anchored evaluator
+definition audit for `SqliteCliAnalysis`, `analyze_sqlite_cli_args`, and
+`sqlite_code_file_references` is empty. The final evaluator search for
+`CommandFileOperand` and `command_file_operand` is also empty. The reverse audit
+shows SQLite grammar definitions only in `sqlite_analyzer`; evaluator references
+are its import, four argv-analysis consumers, and the narrow nested-scanner
+call. The SQLite resolver arm is dispatch and generic mapping only.
+`src/evaluator.rs` fell from 21,751 lines at immediate pre-PR-E `0938488` to
+21,552 lines at `fdb7127`, with no forwarding wrapper, duplicate operand helper,
+or SQLite grammar left behind.
+
+The focused SQLite analyzer suite passed 8 tests with its release diagnostic
+ignored, the four SQLite allowlist/closure tests passed, and the eight-case
+regression corpus passed. `cargo fmt --check`, `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, the full Rust suite and doctests,
+and the explicit-current-binary 356-case e2e suite passed. The native Windows
+GNU library cross-check was attempted, but the installed Rust target cannot
+compile C dependencies on this host because `x86_64-w64-mingw32-gcc` is absent;
+that platform check remains deferred to CI without changing its requirement.
+
+The direct pack analyzer diagnostic measured 147 ns/iteration inline,
+221 ns/iteration file, and 30 ns/iteration stdin over 250,000 iterations.
+Criterion's SQLite decision-path intervals were 92.224-93.676 us inline,
+110.68-112.15 us file, and 141.01-142.53 us stdin. The full-pipeline intervals
+were 73.580-74.310 us safe Git, 92.827-93.585 us destructive Git,
+131.732-132.602 us simple heredoc, 128.859-130.481 us inline Python, and
+1.890-1.900 ms medium heredoc, all within the existing absolute budgets.
+
+The process comparison used isolated release builds of exact immediate pre-PR-E
+`0938488` and current production commit `fdb7127`. The baseline source and target
+are retained under `/tmp/dcg-pr-e-baseline.oxGl3A`; the current target is
+retained under `/tmp/dcg-pr-e-current.mNtMt5`. Their binaries are
+`4cd33c9e40e3d155418a5499689f737d18921390009a4a85345355c392d98cca`
+(baseline, 26,800,208 bytes) and
+`ad63211dca156f00729c2588aa95b846598d8af991373212a2276ecafd869ba6`
+(current, 26,800,336 bytes), with `cmp` returning 1. No temporary worktree,
+target root, binary, or performance artifact was removed.
+
+Two complete runs each used 30 warmups and 2,500 randomized adjacent pairs per
+case. Semantic prechecks alone retained the 1,000 ms allowance; measured
+invocations retained the hard 200 ms ceiling and unchanged
+`post_p99 <= max(pre_p99 * 1.10, pre_p99 + 0.50 ms)` equation. The first run
+passed 18 of 19 cases. All SQLite cases passed: inline 25.987 to 25.226 ms
+(28.586 ms limit), file 55.176 to 50.531 ms (60.694 ms), and stdin 55.528 to
+52.604 ms (61.081 ms). Only unrelated `mysql_file` failed at p99, 73.669 to
+86.380 ms against an 81.036 ms limit, while its mean, median, and p95 moved only
+23.585 to 23.983 ms, 21.607 to 21.854 ms, and 37.773 to 38.644 ms.
+
+The fixed full-suite rerun preserved the first artifacts and passed 17 of 19
+cases. SQLite again passed: inline 28.001 to 29.807 ms (30.801 ms limit), file
+22.777 to 23.168 ms (25.055 ms), and stdin 39.880 to 41.155 ms (43.868 ms).
+The prior `mysql_file` failure disappeared, while unrelated `keydb_inline`
+failed by 0.149 ms and `redis_stdin` by 0.340 ms. Their lower-order statistics
+remained flat: `keydb_inline` mean/median/p95 were 6.483/5.768/11.173 ms versus
+6.567/5.762/11.337 ms, and `redis_stdin` were 19.205/18.446/25.215 ms versus
+19.440/18.634/25.517 ms. Baseline p99 itself swung between the two runs from
+6.916 to 19.378 ms for `keydb_inline` (2.80x), 23.212 to 42.208 ms for
+`redis_stdin` (1.82x), and 73.669 to 65.902 ms for `mysql_file`. The failures
+therefore moved among untouched analyzers while every SQLite case passed twice;
+under the PR B process/scheduler tail-noise precedent, no third run, SQLite
+production change, or performance issue is warranted.
+
+The first artifacts are
+`target/perf/database-cli/0938488-paired-pr-e-baseline.json`,
+`target/perf/database-cli/fdb7127-pr-e-paired.json`, and
+`target/perf/database-cli/fdb7127-pr-e-paired-comparison.md`. The preserved
+rerun artifacts are
+`target/perf/database-cli/0938488-paired-pr-e-rerun1-baseline.json`,
+`target/perf/database-cli/fdb7127-pr-e-rerun1-paired.json`, and
+`target/perf/database-cli/fdb7127-pr-e-rerun1-paired-comparison.md`.
+
+The required analyze-once/common-dispatch follow-up could not be filed locally:
+`br --help` exited 126 with `zsh:2: permission denied: br`, and `type br`
+reported `br not found`. This exact tooling blocker is carried in the PR E
+handoff; no issue identifier was invented and no analyze-once work was folded
+into PR E. With behavior, ownership, correctness, absolute benchmarks, two
+all-pass SQLite paired comparisons, and the cross-suite tail-noise attribution
+recorded, PR E is closed and locally validated under the existing PR B
+precedent.
 
 ## Cross-PR Coordination Protocol
 
