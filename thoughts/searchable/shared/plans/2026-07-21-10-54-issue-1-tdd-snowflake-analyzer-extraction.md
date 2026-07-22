@@ -1481,7 +1481,19 @@ assertions, bounds, or lints to make a refactor pass.
 - [x] Behavior 1 — Snowflake argv analysis behind `AnalyzeArgs`.
 - [x] Behavior 2 — pack-owned resolved SQL report interpretation.
 - [x] Behavior 3 — evaluator outcome mapping and old policy removal.
-- [ ] Behavior 4 — hook E2E, cross-platform, full-suite, and performance closure.
+- [x] Behavior 4 — hook E2E, cross-platform, full-suite, and performance closure.
+
+Behavior 4 verification completed on 2026-07-22. The unchanged CI comparator
+passed the isolated 30/300 process run with Snowflake p99 values of 8.71 ms
+(safe; 12.26 ms limit), 15.69 ms (destructive; 22.38 ms limit), and 23.33 ms
+(unverified; 29.10 ms limit). The isolation overlaid the append-only pending
+exceptions file with a fresh file and pinned the harness while sibling
+worktrees were compiling; neither the committed baseline nor the CI thresholds
+changed. A same-host control build of untouched `1737734` demonstrated that
+the unisolated shared store/load made the base miss its own committed limits.
+The final Criterion run used an isolated Cargo target to avoid sibling-worktree
+artifact collisions and measured the three in-process Snowflake cases at
+102.54 us, 139.64 us, and 106.20 us, respectively.
 
 1. Merge Phase 2 Issue #2 and inspect its actual pack outcome API.
 2. Merge/review Redis PR A, confirm its analyzer-lifetime decision, and import
@@ -1600,7 +1612,7 @@ of the shared contract.
       Criterion benchmark is run in final Behavior 4 verification.
 - [x] Immutable pre-extraction Snowflake 30/300 p99 artifact is recorded and the
       CI comparator is proven to reject a synthetic over-limit result.
-- [ ] Blocking closure test is green on the old path and separately proven red
+- [x] Blocking closure test is green on the old path and separately proven red
       with each analyzer seam disconnected.
 - [x] Exclusive reservations cover all shared files before edits.
 - [x] Peer analyzer-cluster owners have received the lease/order announcement.
