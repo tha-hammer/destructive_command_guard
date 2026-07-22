@@ -206,8 +206,13 @@ impl AnalyzeArgs for CmdHostAnalyzer {
 
 #[cfg(test)]
 mod tests {
-    use super::{CmdHostAnalyzer, HostArgsAnalysis, HostPayload, PowerShellHostAnalyzer};
+    use super::{
+        AnalyzerOrigin, CmdHostAnalyzer, HostArgsAnalysis, HostPayload, LauncherAnalysis,
+        PowerShellHostAnalyzer, analyze_windows_launchers,
+    };
+    use crate::normalize::ShellDialect;
     use crate::packs::AnalyzeArgs;
+    use std::borrow::Cow;
 
     fn assert_analyze_args<T: AnalyzeArgs>(analyzer: &T, args: &[String]) {
         let _ = analyzer.analyze_args(args);
@@ -303,5 +308,121 @@ mod tests {
             CmdHostAnalyzer.analyze_args(&argv(&["/q"])),
             HostArgsAnalysis::NoExecutablePayload
         );
+    }
+
+    #[test]
+    fn launcher_discovery_recognizes_basenames_call_operators_and_multiple_segments() {
+        let command = r#"& 'C:\Windows\System32\pwsh.exe' -Command Remove-Item; cmd.exe /c rd /s tree"#;
+        let LauncherAnalysis::Verified {
+            envelopes,
+            all_segments_are_envelopes,
+        } = analyze_windows_launchers(command, ShellDialect::PowerShell, 4096)
+        else {
+            panic!("expected two verified launcher envelopes");
+        };
+
+        assert!(all_segments_are_envelopes);
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0].source, "Remove-Item");
+        assert_eq!(envelopes[0].dialect, ShellDialect::PowerShell);
+        assert_eq!(envelopes[0].launcher, "PowerShell -Command");
+        assert_eq!(envelopes[1].source, "rd /s tree");
+        assert_eq!(envelopes[1].dialect, ShellDialect::Cmd);
+        for envelope in &envelopes {
+            assert_eq!(&command[envelope.origin.clone()], command.get(envelope.origin.clone()).unwrap());
+        }
+    }
+
+    #[test]
+    fn launcher_discovery_distinguishes_mixed_and_not_applicable_commands() {
+        let LauncherAnalysis::Verified {
+            envelopes,
+            all_segments_are_envelopes,
+        } = analyze_windows_launchers(
+            "pwsh -Command Remove-Item; Write-Output safe",
+            ShellDialect::PowerShell,
+            4096,
+        )
+        else {
+            panic!("expected one launcher envelope in a mixed command");
+        };
+        assert_eq!(envelopes.len(), 1);
+        assert!(!all_segments_are_envelopes);
+        assert_eq!(
+            analyze_windows_launchers("Write-Output safe", ShellDialect::PowerShell, 4096),
+            LauncherAnalysis::NotApplicable
+        );
+    }
+
+    #[test]
+    fn launcher_discovery_preserves_unknown_dialect_unverified_precedence() {
+        let LauncherAnalysis::ApplicableButUnverified(diagnostic) = analyze_windows_launchers(
+            "call %DCG_DYNAMIC%",
+            ShellDialect::Unknown,
+            4096,
+        ) else {
+            panic!("an unverified candidate must beat another dialect's interpretation");
+        };
+
+        assert_eq!(diagnostic.origin, AnalyzerOrigin::WindowsLauncher);
+        assert_eq!(
+            diagnostic.reason,
+            "embedded Cmd launcher command contains runtime expansion that dcg cannot statically verify"
+        );
+        let span = diagnostic.source_span.expect("candidate span");
+        assert_eq!(&"call %DCG_DYNAMIC%"[span], "call %DCG_DYNAMIC%");
+    }
+
+    #[test]
+    fn encoded_payload_owns_decoded_source_and_starts_a_new_coordinate_root() {
+        let encoded = "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAdAByAGUAZQA=";
+        let command = format!("powershell.exe -EncodedCommand {encoded}");
+        let LauncherAnalysis::Verified { envelopes, .. } =
+            analyze_windows_launchers(&command, ShellDialect::PowerShell, 4096)
+        else {
+            panic!("expected encoded launcher envelope");
+        };
+
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].source, "Remove-Item tree");
+        assert!(matches!(envelopes[0].source, Cow::Owned(_)));
+        assert_eq!(envelopes[0].nested_source_origin, 0.."Remove-Item tree".len());
+        assert_eq!(&command[envelopes[0].origin.clone()], command);
+    }
+
+    #[test]
+    fn exact_cmd_echo_suppressed_tail_can_borrow_and_multibyte_origin_is_valid() {
+        let command = "écho safe; @rd /s tree";
+        let LauncherAnalysis::Verified { envelopes, .. } =
+            analyze_windows_launchers(command, ShellDialect::Cmd, 4096)
+        else {
+            panic!("expected the echo-suppressed command envelope");
+        };
+
+        assert_eq!(envelopes.len(), 1);
+        assert!(matches!(envelopes[0].source, Cow::Borrowed("rd /s tree")));
+        assert_eq!(&command[envelopes[0].origin.clone()], "@rd /s tree");
+        assert!(command.is_char_boundary(envelopes[0].origin.start));
+        assert!(command.is_char_boundary(envelopes[0].origin.end));
+    }
+
+    #[test]
+    fn malformed_encoded_payload_and_payload_bounds_are_unverified() {
+        for command in [
+            "powershell -EncodedCommand !!!",
+            "powershell -EncodedCommand QQ==",
+            "powershell -EncodedCommand ANg=",
+            "pwsh -Command 12345",
+        ] {
+            let limit = if command.ends_with("12345") { 4 } else { 4096 };
+            let LauncherAnalysis::ApplicableButUnverified(diagnostic) =
+                analyze_windows_launchers(command, ShellDialect::PowerShell, limit)
+            else {
+                panic!("must fail closed for {command:?}");
+            };
+            assert_eq!(diagnostic.origin, AnalyzerOrigin::WindowsLauncher);
+            assert!(!diagnostic.reason.is_empty());
+            assert!(diagnostic.source_span.is_some());
+        }
     }
 }
