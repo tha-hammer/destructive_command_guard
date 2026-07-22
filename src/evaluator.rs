@@ -15441,27 +15441,35 @@ mod tests {
     }
 
     fn project_allowlists_for_rule(rule: &str, reason: &str) -> LayeredAllowlist {
-        let rule = RuleId::parse(rule).expect("rule id must parse");
+        project_allowlists_for_rules(&[(rule, reason)])
+    }
+
+    fn project_allowlists_for_rules(rules: &[(&str, &str)]) -> LayeredAllowlist {
         LayeredAllowlist {
             layers: vec![LoadedAllowlistLayer {
                 layer: AllowlistLayer::Project,
                 path: PathBuf::from("project-allowlist.toml"),
                 file: AllowlistFile {
-                    entries: vec![AllowEntry {
-                        selector: AllowSelector::Rule(rule),
-                        reason: reason.to_string(),
-                        added_by: None,
-                        added_at: None,
-                        expires_at: None,
-                        ttl: None,
-                        session: None,
-                        session_id: None,
-                        context: None,
-                        conditions: HashMap::new(),
-                        environments: Vec::new(),
-                        paths: None,
-                        risk_acknowledged: false,
-                    }],
+                    entries: rules
+                        .iter()
+                        .map(|(rule, reason)| AllowEntry {
+                            selector: AllowSelector::Rule(
+                                RuleId::parse(rule).expect("rule id must parse"),
+                            ),
+                            reason: (*reason).to_string(),
+                            added_by: None,
+                            added_at: None,
+                            expires_at: None,
+                            ttl: None,
+                            session: None,
+                            session_id: None,
+                            context: None,
+                            conditions: HashMap::new(),
+                            environments: Vec::new(),
+                            paths: None,
+                            risk_acknowledged: false,
+                        })
+                        .collect(),
                     errors: Vec::new(),
                 },
             }],
@@ -15931,6 +15939,97 @@ mod tests {
                 .and_then(|info| info.pattern_name.as_deref()),
             Some("delete-all")
         );
+
+        let tied_fallback = evaluate_with_pack_ids_and_allowlists_at_path(
+            "snow sql -q 'DROP TABLE prod.users; TRUNCATE TABLE prod.events; DELETE FROM prod.audit'",
+            &pack,
+            &allowlists,
+            None,
+        );
+        let tied_info = tied_fallback
+            .pattern_info
+            .as_ref()
+            .expect("an unallowlisted equal-severity finding must still deny");
+        assert_eq!(
+            tied_info.pattern_name.as_deref(),
+            Some("delete-all"),
+            "the last source-ordered maximum-severity finding must win when the primary is allowlisted"
+        );
+        assert_eq!(
+            tied_info.matched_text_preview.as_deref(),
+            Some(" DELETE FROM prod.audit")
+        );
+        let tied_explanation = tied_info
+            .explanation
+            .as_deref()
+            .expect("the fallback denial must retain the complete summary");
+        assert!(
+            tied_explanation.starts_with(
+                "Add a reviewed WHERE predicate and run the equivalent SELECT and COUNT first.\n\nSnowflake semantic analysis found 3 guarded statement(s) in source order; 2 still require approval:"
+            ),
+            "the selected rule explanation and counts must remain stable: {tied_explanation}"
+        );
+        let drop_position = tied_explanation
+            .find("`drop-table` (allowlisted)")
+            .expect("the summary must retain the allowlisted primary");
+        let truncate_position = tied_explanation
+            .find("`truncate-table`")
+            .expect("the summary must retain the first remaining tie");
+        let delete_position = tied_explanation
+            .find("`delete-all`")
+            .expect("the summary must retain the selected final tie");
+        assert!(drop_position < truncate_position && truncate_position < delete_position);
+        assert_eq!(
+            tied_info.suggestions,
+            crate::packs::database::snowflake::create_pack()
+                .destructive_patterns
+                .iter()
+                .find(|pattern| pattern.name == Some("delete-all"))
+                .expect("delete-all metadata must remain registered")
+                .suggestions
+        );
+
+        let all_allowlists = project_allowlists_for_rules(&[
+            (
+                "database.snowflake:drop-table",
+                "reviewed Snowflake drop fixture",
+            ),
+            (
+                "database.snowflake:delete-all",
+                "reviewed Snowflake delete fixture",
+            ),
+        ]);
+        let all_allowlisted = evaluate_with_pack_ids_and_allowlists_at_path(
+            "snow sql -q 'DROP TABLE prod.users; DELETE FROM prod.audit'",
+            &pack,
+            &all_allowlists,
+            None,
+        );
+        assert!(all_allowlisted.is_allowed());
+        assert_eq!(all_allowlisted.pattern_info, None);
+        let override_info = all_allowlisted
+            .allowlist_override
+            .as_ref()
+            .expect("all-allowlisted findings must surface the first source-ordered hit");
+        assert_eq!(override_info.layer, AllowlistLayer::Project);
+        assert_eq!(override_info.reason, "reviewed Snowflake drop fixture");
+        assert_eq!(
+            override_info.matched.pattern_name.as_deref(),
+            Some("drop-table")
+        );
+        assert_eq!(override_info.matched.matched_span, None);
+        assert_eq!(
+            override_info.matched.matched_text_preview.as_deref(),
+            Some("DROP TABLE prod.users;")
+        );
+
+        for result in [&multi, &secondary, &tied_fallback, &all_allowlisted] {
+            assert!(!result.quick_rejected);
+            assert_eq!(result.branch_context, None);
+            assert_eq!(result.session_occurrence, None);
+            assert_eq!(result.graduated_response, None);
+            assert_eq!(result.bypass_method, None);
+        }
 
         let temp = tempfile::tempdir().expect("create Snowflake evaluator fixture directory");
         std::fs::create_dir(temp.path().join("migrations"))

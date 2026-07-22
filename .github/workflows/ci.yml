@@ -1169,15 +1169,15 @@ jobs:
         run: |
           set +e
 
-          BASELINE_JSON="perf/baselines/2026-01-11-after-lazy.json"
+          BASELINE_JSON="perf/baselines/1737734d8f59937ab134ca6eefa3bbef9793e881-snowflake-pre-extraction.json"
           CURRENT_JSON="perf-current.json"
           REPORT_MD="perf-regression-report.md"
 
           python3 scripts/perf_baseline.py \
             --bin target/release/dcg \
             --output "$CURRENT_JSON" \
-            --warmup 10 \
-            --runs 80 \
+            --warmup 30 \
+            --runs 300 \
             --skip-trace
           GEN_EXIT=$?
           if [ "$GEN_EXIT" -ne 0 ]; then
@@ -1197,6 +1197,14 @@ jobs:
           mult = 2.5
           slack_ms = 5.0
           rss_slack_kb = 8192
+          snowflake_case_ids = {
+              "snowflake_safe",
+              "snowflake_destructive",
+              "snowflake_unverified",
+          }
+          snowflake_p99_mult = 1.20
+          snowflake_p99_slack_ms = 1.0
+          snowflake_p99_absolute_ms = 50.0
 
           with open(baseline_path, "r", encoding="utf-8") as handle:
               baseline = json.load(handle)
@@ -1219,14 +1227,33 @@ jobs:
 
               b_p50 = float(b.get("p50_ms", 0.0))
               c_p50 = float(c.get("p50_ms", 0.0))
+              b_p99 = float(b.get("p99_ms", 0.0))
+              c_p99 = float(c.get("p99_ms", 0.0))
 
               limit_p50 = b_p50 * mult + slack_ms
-              status = "OK" if c_p50 <= limit_p50 else "REGRESSED"
-              rows.append((case_id, b_p50, c_p50, limit_p50, status))
+              p99_limit = None
+              if case_id in snowflake_case_ids:
+                  p99_limit = min(
+                      b_p99 * snowflake_p99_mult + snowflake_p99_slack_ms,
+                      snowflake_p99_absolute_ms,
+                  )
+              status = "OK" if c_p50 <= limit_p50 and (
+                  p99_limit is None or c_p99 <= p99_limit
+              ) else "REGRESSED"
+              rows.append(
+                  (case_id, b_p50, c_p50, limit_p50, b_p99, c_p99, p99_limit, status)
+              )
 
               if c_p50 > limit_p50:
                   violations.append(
                       f"{case_id} p50_ms {c_p50:.2f} > {limit_p50:.2f} (baseline {b_p50:.2f}, mult {mult}x + {slack_ms}ms)"
+                  )
+
+              if p99_limit is not None and c_p99 > p99_limit:
+                  violations.append(
+                      f"{case_id} p99_ms {c_p99:.2f} > {p99_limit:.2f} "
+                      f"(baseline {b_p99:.2f}, relative {snowflake_p99_mult}x + "
+                      f"{snowflake_p99_slack_ms}ms, absolute {snowflake_p99_absolute_ms}ms)"
                   )
 
               b_rss = b.get("max_rss_kb")
@@ -1249,12 +1276,19 @@ jobs:
           lines.append("")
           lines.append(f"- Baseline: `{baseline_path}`")
           lines.append(f"- Threshold: `current_p50_ms <= baseline_p50_ms * {mult} + {slack_ms}ms`")
+          lines.append(
+              f"- Snowflake p99 threshold: `current_p99_ms <= baseline_p99_ms * {snowflake_p99_mult} + {snowflake_p99_slack_ms}ms` and `<= {snowflake_p99_absolute_ms}ms`"
+          )
           lines.append(f"- RSS slack: `max(baseline*2, baseline+{rss_slack_kb}KB)` (when available)")
           lines.append("")
-          lines.append("| Case | Baseline p50 (ms) | Current p50 (ms) | Limit (ms) | Status |")
-          lines.append("|------|-------------------|-----------------|-----------|--------|")
-          for case_id, b_p50, c_p50, limit_p50, status in rows:
-              lines.append(f"| `{case_id}` | {b_p50:.2f} | {c_p50:.2f} | {limit_p50:.2f} | {status} |")
+          lines.append("| Case | Baseline p50 | Current p50 | p50 limit | Baseline p99 | Current p99 | p99 limit | Status |")
+          lines.append("|------|-------------:|------------:|----------:|-------------:|------------:|----------:|--------|")
+          for case_id, b_p50, c_p50, limit_p50, b_p99, c_p99, p99_limit, status in rows:
+              p99_limit_text = "n/a" if p99_limit is None else f"{p99_limit:.2f}"
+              lines.append(
+                  f"| `{case_id}` | {b_p50:.2f} | {c_p50:.2f} | {limit_p50:.2f} | "
+                  f"{b_p99:.2f} | {c_p99:.2f} | {p99_limit_text} | {status} |"
+              )
           lines.append("")
 
           if violations:
