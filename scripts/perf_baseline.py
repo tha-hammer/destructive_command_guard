@@ -40,6 +40,12 @@ Database CLI comparisons canonicalize only the runner-created fixture root:
 ...     ]
 ... ]
 ['psql -f {fixture}/danger.psql', "mysql -e 'source {fixture}/danger.mysql'", 'mongosh {fixture}/danger.mongodb', "sqlite3 app.db '.read {fixture}/danger.sqlite'"]
+>>> base_env = {"DCG_HOOK_TIMEOUT_MS": "200", "HOME": "/tmp/isolated-home"}
+>>> precheck_env = semantic_precheck_env(base_env)
+>>> precheck_env["DCG_HOOK_TIMEOUT_MS"]
+'1000'
+>>> base_env["DCG_HOOK_TIMEOUT_MS"]
+'200'
 """
 
 from __future__ import annotations
@@ -56,6 +62,16 @@ import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+
+SEMANTIC_PRECHECK_TIMEOUT_MS = "1000"
+
+
+def semantic_precheck_env(env: Dict[str, str]) -> Dict[str, str]:
+    """Give semantic checks headroom without changing measured invocations."""
+    prepared = env.copy()
+    prepared["DCG_HOOK_TIMEOUT_MS"] = SEMANTIC_PRECHECK_TIMEOUT_MS
+    return prepared
 
 
 def run_one(
@@ -87,25 +103,30 @@ def verify_decision(
     expected: str,
 ) -> None:
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}).encode()
+    precheck_env = semantic_precheck_env(env)
     result = subprocess.run(
         [bin_path],
         input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=False,
-        env=env,
+        env=precheck_env,
         cwd=cwd,
     )
+    reason = None
     if not result.stdout.strip():
         decision = "allow"
     else:
         try:
             response = json.loads(result.stdout)
-            decision = response["hookSpecificOutput"]["permissionDecision"]
+            hook_output = response["hookSpecificOutput"]
+            decision = hook_output["permissionDecision"]
+            reason = hook_output.get("permissionDecisionReason")
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
             raise RuntimeError("pre-check emitted an invalid hook response") from exc
     if decision != expected:
-        raise RuntimeError(f"pre-check returned unexpected decision {decision!r}")
+        detail = f": {reason}" if reason else ""
+        raise RuntimeError(f"pre-check returned unexpected decision {decision!r}{detail}")
 
 
 def measure_max_rss_kb(
