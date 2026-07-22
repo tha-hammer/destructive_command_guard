@@ -849,7 +849,22 @@ fn has_explicit_stdin_redirect(command: &str) -> bool {
                 double = !double;
                 index += 1;
             }
-            b'<' if !single && !double => return true,
+            b'<' if !single && !double => {
+                let mut descriptor_start = index;
+                while descriptor_start > 0 && bytes[descriptor_start - 1].is_ascii_digit() {
+                    descriptor_start -= 1;
+                }
+                if descriptor_start < index {
+                    let has_descriptor_boundary = descriptor_start == 0
+                        || bytes[descriptor_start - 1].is_ascii_whitespace()
+                        || matches!(bytes[descriptor_start - 1], b';' | b'&' | b'|');
+                    if has_descriptor_boundary && &command[descriptor_start..index] != "0" {
+                        index += 1;
+                        continue;
+                    }
+                }
+                return true;
+            }
             _ => index += 1,
         }
     }
@@ -1227,6 +1242,7 @@ mod tests {
             "echo 'rm -r ./tree' | bash --help",
             "echo 'rm -r ./tree' | zsh --version",
             "echo 'rm -r ./tree' | sh < script.sh",
+            "echo 'rm -r ./tree' | sh 0< script.sh",
         ] {
             assert_eq!(
                 ShellSourceAnalyzer.collect_executable_sources(
@@ -1244,6 +1260,8 @@ mod tests {
             "echo 'rm -r ./tree' | sh",
             "echo 'rm -r ./tree' | bash -s worker",
             "echo 'rm -r ./tree' | dash -",
+            "echo 'rm -r ./tree' | sh 2< errors.txt",
+            "echo 'rm -r ./tree' | sh 3< side-input.txt",
         ] {
             assert!(matches!(
                 ShellSourceAnalyzer.collect_executable_sources(
