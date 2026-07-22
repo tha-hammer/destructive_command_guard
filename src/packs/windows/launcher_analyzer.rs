@@ -45,6 +45,33 @@ enum PowerShellHostOption {
     Unknown,
 }
 
+const POWERSHELL_NO_VALUE_OPTIONS: &[&str] = &[
+    "help",
+    "interactive",
+    "login",
+    "mta",
+    "noexit",
+    "nologo",
+    "noninteractive",
+    "noprofile",
+    "noprofileloadtime",
+    "sshservermode",
+    "sta",
+];
+
+const POWERSHELL_VALUE_OPTIONS: &[&str] = &[
+    "configurationfile",
+    "configurationname",
+    "custompipename",
+    "executionpolicy",
+    "inputformat",
+    "outputformat",
+    "settingsfile",
+    "version",
+    "windowstyle",
+    "workingdirectory",
+];
+
 fn powershell_host_option(decoded: &str) -> PowerShellHostOption {
     let Some(name) = decoded.strip_prefix('-') else {
         return PowerShellHostOption::Unknown;
@@ -57,44 +84,19 @@ fn powershell_host_option(decoded: &str) -> PowerShellHostOption {
         return PowerShellHostOption::EncodedCommand;
     }
 
-    const NO_VALUE: &[&str] = &[
-        "help",
-        "interactive",
-        "login",
-        "mta",
-        "noexit",
-        "nologo",
-        "noninteractive",
-        "noprofile",
-        "noprofileloadtime",
-        "sshservermode",
-        "sta",
-    ];
-    if NO_VALUE.contains(&name.as_str()) {
+    if POWERSHELL_NO_VALUE_OPTIONS.contains(&name.as_str()) {
         return PowerShellHostOption::NoValue;
     }
 
-    const VALUE: &[&str] = &[
-        "configurationfile",
-        "configurationname",
-        "custompipename",
-        "executionpolicy",
-        "inputformat",
-        "outputformat",
-        "settingsfile",
-        "version",
-        "windowstyle",
-        "workingdirectory",
-    ];
-    if VALUE.contains(&name.as_str()) {
+    if POWERSHELL_VALUE_OPTIONS.contains(&name.as_str()) {
         return PowerShellHostOption::Value;
     }
 
-    let mut matches = NO_VALUE
+    let mut matches = POWERSHELL_NO_VALUE_OPTIONS
         .iter()
         .map(|candidate| (*candidate, PowerShellHostOption::NoValue))
         .chain(
-            VALUE
+            POWERSHELL_VALUE_OPTIONS
                 .iter()
                 .map(|candidate| (*candidate, PowerShellHostOption::Value)),
         )
@@ -117,16 +119,12 @@ impl AnalyzeArgs for PowerShellHostAnalyzer {
         while let Some(raw) = args.get(index) {
             match powershell_host_option(raw) {
                 PowerShellHostOption::Command => {
-                    let Some(words) = args.get(index + 1..) else {
+                    let Some(words) = args.get(index + 1..).filter(|words| !words.is_empty())
+                    else {
                         return HostArgsAnalysis::ApplicableButUnverified(Cow::Borrowed(
                             "PowerShell -Command has no statically inspectable payload",
                         ));
                     };
-                    if words.is_empty() {
-                        return HostArgsAnalysis::ApplicableButUnverified(Cow::Borrowed(
-                            "PowerShell -Command has no statically inspectable payload",
-                        ));
-                    }
                     if words.first().is_some_and(|word| word == "-") {
                         return HostArgsAnalysis::ApplicableButUnverified(Cow::Borrowed(
                             "PowerShell -Command - executes commands read dynamically from stdin",
@@ -182,16 +180,11 @@ impl AnalyzeArgs for CmdHostAnalyzer {
         while let Some(raw) = args.get(index) {
             let option = raw.to_ascii_lowercase();
             if matches!(option.as_str(), "/c" | "/k") {
-                let Some(words) = args.get(index + 1..) else {
+                let Some(words) = args.get(index + 1..).filter(|words| !words.is_empty()) else {
                     return HostArgsAnalysis::ApplicableButUnverified(Cow::Owned(format!(
                         "cmd {option} has no statically inspectable payload"
                     )));
                 };
-                if words.is_empty() {
-                    return HostArgsAnalysis::ApplicableButUnverified(Cow::Owned(format!(
-                        "cmd {option} has no statically inspectable payload"
-                    )));
-                }
                 return HostArgsAnalysis::Verified(HostPayload::CmdCommand {
                     words,
                     keep_open: option == "/k",
