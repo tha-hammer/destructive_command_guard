@@ -1544,6 +1544,51 @@ reference grammar.
 - No duplicated shared operand parsing appears.
 - Structural and full verification gates pass.
 
+### PR C implementation and validation status
+
+PR C's behavior commits are `01741e4` (Red characterization), `82c24dc`
+(pack-owned analyzers), and `8d3e2ee` (evaluator rewiring). Both deliberate Red
+disconnections failed in the expected allow-versus-deny direction before being
+restored. The anchored evaluator-definition search is empty; `mysql` and
+`mariadb` share the pack analyzer at the pipe, code, file, and unverified-source
+consumers; and the resolver-time MySQL arm contains only scanner dispatch plus
+evaluator-owned generic path/error mapping.
+
+The pure analyzer tests, MySQL allowlist/closure tests, regression corpus, full
+Rust suite and doctests, format, Linux all-target check, clippy with warnings
+denied, explicit current-binary 356-case e2e suite, direct analyzer diagnostic,
+`database_cli` Criterion group, and `full_pipeline` heredoc benchmark passed.
+The MySQL direct analyzer measured 157 ns/iteration inline, 82 ns file, and
+10 ns stdin. Criterion measured `mysql_inline` at 102-112 us, `mysql_file` at
+115-117 us, `mysql_stdin` at 128-139 us, and retained the characterized
+`mariadb_inline` quick-reject allow at 11-12 us. The local Windows cross-check
+remains explicitly deferred to CI because this sandbox lacks the target and
+MinGW toolchain; the gate itself remains required and unchanged.
+
+The original serial 500-run process artifact
+`target/perf/database-cli/8d3e2ee-pr-c.json` reproduced the already-diagnosed
+tail-noise problem: `mysql_inline` exceeded only at p99 while its p50 and mean
+improved, and unchanged `sqlite_stdin` suffered a host scheduling tail spike.
+The approved harness correction landed separately at `03d33e4`; it randomizes
+adjacent baseline/current launches in one fixture session and leaves the budget
+equation unchanged. A single deterministic 2,500-pair run compared the immediate
+pre-PR-C binary `33783ec` with PR C. Every one of the 18 measured cases passed,
+including `mysql_inline` (47.405 to 48.591 ms p99; 52.145 ms limit),
+`mysql_file` (59.787 to 59.978 ms; 65.766 ms limit), `mysql_stdin` (69.903 to
+70.730 ms; 76.894 ms limit), `valkey_inline` (9.675 to 9.907 ms; 10.643 ms
+limit), and `sqlite_stdin` (46.524 to 45.844 ms; 51.176 ms limit).
+
+PR C is not yet closed, however. During that paired run, the `psql_stdin`
+semantic precheck returned `ask` for both binaries. Both artifacts therefore
+record the same runner error and omit that case, making the comparison report
+nonzero despite no measured threshold violation. The artifacts are
+`target/perf/database-cli/33783ec-paired-pr-c-baseline.json`,
+`target/perf/database-cli/03d33e4-pr-c-paired.json`, and
+`target/perf/database-cli/03d33e4-pr-c-paired-comparison.md`. No case was
+selectively retried, no threshold was changed, and PR D has not started. This
+unanticipated precheck failure requires an explicit decision before another
+measurement attempt or any harness timeout-policy change.
+
 ---
 
 ## PR D — MongoDB/mongosh extraction
