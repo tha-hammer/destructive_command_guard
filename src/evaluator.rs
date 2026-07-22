@@ -54,7 +54,9 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
-use crate::packs::database::snowflake_analyzer::SnowflakeAnalyzer;
+use crate::packs::database::snowflake_analyzer::{
+    SnowflakeAllowlistEvidence, SnowflakeAnalysisOutcome, SnowflakeAnalyzer,
+};
 use crate::packs::{
     AnalyzeArgs, PatternSuggestion, REGISTRY, extract_match_preview, pack_aware_quick_reject,
     pack_aware_quick_reject_with_normalized,
@@ -12091,6 +12093,38 @@ fn unverified_indirect_input_result(
     ))
 }
 
+fn record_snowflake_allowlist_evidence(
+    pack_id: &str,
+    evidence: SnowflakeAllowlistEvidence<'_>,
+    first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
+) {
+    if first_allowlist_hit.is_some() {
+        return;
+    }
+
+    let SnowflakeAllowlistEvidence {
+        finding,
+        layer,
+        reason,
+    } = evidence;
+    let pattern = finding.pattern;
+    *first_allowlist_hit = Some((
+        PatternMatch {
+            pack_id: Some(pack_id.to_string()),
+            pattern_name: pattern.name.map(str::to_string),
+            severity: Some(pattern.severity),
+            reason: pattern.reason.to_string(),
+            source: MatchSource::Pack,
+            matched_span: None,
+            matched_text_preview: Some(finding.preview),
+            explanation: pattern.explanation.map(str::to_string),
+            suggestions: pattern.suggestions,
+        },
+        layer,
+        reason,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_indirect_payload_patterns(
     pack_id: &str,
@@ -12104,144 +12138,78 @@ fn evaluate_indirect_payload_patterns(
     deadline: Option<&Deadline>,
 ) -> Option<EvaluationResult> {
     if pack_id == "database.snowflake" {
-        use crate::packs::Severity;
-        use crate::packs::database::snowflake::SnowflakeSqlReportScan;
-
-        let report = match crate::packs::database::snowflake::scan_sql_report_with_options(
+        let outcome = SnowflakeAnalyzer.analyze_resolved_payload(
+            pack,
             payload,
             snowflake_templating,
             snowflake_retain_comments,
-        ) {
-            SnowflakeSqlReportScan::Safe => return None,
-            SnowflakeSqlReportScan::Unverified(error) => {
-                return unverified_indirect_input_result(
-                    pack_id,
-                    &error.reason,
-                    allowlists,
-                    project_path,
-                    first_allowlist_hit,
-                );
-            }
-            SnowflakeSqlReportScan::Match(report) => report,
-        };
-
-        let mut unallowlisted = Vec::with_capacity(report.findings.len());
-        let mut summaries = Vec::with_capacity(report.findings.len());
-        for finding in &report.findings {
-            if deadline_exceeded(deadline) {
-                return Some(EvaluationResult::indeterminate_due_to_budget());
-            }
-            let Some(_) = payload.get(finding.statement_span.clone()) else {
-                return unverified_indirect_input_result(
-                    pack_id,
-                    "the Snowflake semantic scanner returned an invalid statement span",
-                    allowlists,
-                    project_path,
-                    first_allowlist_hit,
-                );
-            };
-            let Some(pattern) = pack
-                .destructive_patterns
-                .iter()
-                .find(|pattern| pattern.name == Some(finding.pattern_name))
-            else {
-                return unverified_indirect_input_result(
-                    pack_id,
-                    "the Snowflake semantic scanner returned an unregistered rule",
-                    allowlists,
-                    project_path,
-                    first_allowlist_hit,
-                );
-            };
-            let pattern_name = pattern.name.unwrap_or("unnamed");
-            let allowlist_hit = allowlists.match_rule_at_path(pack_id, pattern_name, project_path);
-            let status = if allowlist_hit.is_some() {
-                " (allowlisted)"
-            } else {
-                ""
-            };
-            let span = MatchSpan {
-                start: finding.statement_span.start,
-                end: finding.statement_span.end,
-            };
-            let preview =
-                extract_match_preview(payload, span.start..span.end).replace(['\r', '\n'], " ");
-            summaries.push(format!(
-                "- bytes {}..{} `{pattern_name}`{status}: {preview}",
-                finding.statement_span.start, finding.statement_span.end
-            ));
-
-            if let Some(hit) = allowlist_hit {
-                if first_allowlist_hit.is_none() {
-                    *first_allowlist_hit = Some((
-                        PatternMatch {
-                            pack_id: Some(pack_id.to_string()),
-                            pattern_name: pattern.name.map(str::to_string),
-                            severity: Some(pattern.severity),
-                            reason: pattern.reason.to_string(),
-                            source: MatchSource::Pack,
-                            matched_span: None,
-                            matched_text_preview: Some(preview.clone()),
-                            explanation: pattern.explanation.map(str::to_string),
-                            suggestions: pattern.suggestions,
-                        },
-                        hit.layer,
-                        hit.entry.reason.clone(),
-                    ));
-                }
-            } else {
-                unallowlisted.push((finding, pattern));
-            }
-        }
-
-        if unallowlisted.is_empty() {
-            return None;
-        }
-
-        let severity_rank = |severity: Severity| match severity {
-            Severity::Critical => 4,
-            Severity::High => 3,
-            Severity::Medium => 2,
-            Severity::Low => 1,
-        };
-        let (finding, pattern) = unallowlisted
-            .iter()
-            .copied()
-            .find(|(finding, _)| **finding == report.primary)
-            .or_else(|| {
-                unallowlisted
-                    .iter()
-                    .copied()
-                    .max_by_key(|(_, pattern)| severity_rank(pattern.severity))
-            })
-            .expect("a non-empty Snowflake report has a primary finding");
-        let pattern_name = pattern.name.unwrap_or("unnamed");
-        let mut result = EvaluationResult::denied_by_pack_pattern(
-            pack_id,
-            pattern_name,
-            pattern.reason,
-            pattern.explanation,
-            pattern.severity,
-            pattern.suggestions,
+            |name| allowlists.match_rule_at_path(pack_id, name, project_path),
+            deadline,
         );
-        if let Some(info) = result.pattern_info.as_mut() {
-            let primary_span = MatchSpan {
-                start: finding.statement_span.start,
-                end: finding.statement_span.end,
-            };
-            info.matched_text_preview = Some(extract_match_preview(
-                payload,
-                primary_span.start..primary_span.end,
-            ));
-            info.explanation = Some(format!(
-                "{}\n\nSnowflake semantic analysis found {} guarded statement(s) in source order; {} still require approval:\n{}",
-                pattern.explanation.unwrap_or(pattern.reason),
-                report.findings.len(),
-                unallowlisted.len(),
-                summaries.join("\n")
-            ));
-        }
-        return Some(result);
+        return match outcome {
+            SnowflakeAnalysisOutcome::Safe => None,
+            SnowflakeAnalysisOutcome::Unverified {
+                reason,
+                first_allowlisted,
+            } => {
+                if let Some(evidence) = first_allowlisted {
+                    record_snowflake_allowlist_evidence(pack_id, evidence, first_allowlist_hit);
+                }
+                unverified_indirect_input_result(
+                    pack_id,
+                    &reason,
+                    allowlists,
+                    project_path,
+                    first_allowlist_hit,
+                )
+            }
+            SnowflakeAnalysisOutcome::Indeterminate { first_allowlisted } => {
+                if let Some(evidence) = first_allowlisted {
+                    record_snowflake_allowlist_evidence(pack_id, evidence, first_allowlist_hit);
+                }
+                Some(EvaluationResult::indeterminate_due_to_budget())
+            }
+            SnowflakeAnalysisOutcome::AllowlistedOnly {
+                first_allowlisted,
+                finding_count,
+                summary,
+            } => {
+                let _ = (finding_count, summary);
+                record_snowflake_allowlist_evidence(
+                    pack_id,
+                    first_allowlisted,
+                    first_allowlist_hit,
+                );
+                None
+            }
+            SnowflakeAnalysisOutcome::Deny {
+                selected,
+                finding_count,
+                unallowlisted_count,
+                summary,
+                first_allowlisted,
+            } => {
+                let _ = (finding_count, unallowlisted_count);
+                if let Some(evidence) = first_allowlisted {
+                    record_snowflake_allowlist_evidence(pack_id, evidence, first_allowlist_hit);
+                }
+                let pattern = selected.pattern;
+                let pattern_name = pattern.name.unwrap_or("unnamed");
+                let mut result = EvaluationResult::denied_by_pack_pattern(
+                    pack_id,
+                    pattern_name,
+                    pattern.reason,
+                    pattern.explanation,
+                    pattern.severity,
+                    pattern.suggestions,
+                );
+                if let Some(info) = result.pattern_info.as_mut() {
+                    info.matched_text_preview = Some(selected.preview);
+                    info.explanation = Some(summary);
+                }
+                Some(result)
+            }
+        };
     }
 
     // Route the indirect-payload scan through the single pack entrypoint. The match

@@ -1,12 +1,4 @@
 //! Pack-owned analysis for Snowflake CLI arguments and resolved SQL payloads.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the resolved-payload outcome is wired into the evaluator in Behavior 3"
-    )
-)]
-
 use super::snowflake::{SnowflakeTemplating, UNEXPECTED_POSITIONAL_REASON};
 use crate::allowlist::{AllowlistHit, AllowlistLayer};
 use crate::packs::{AnalyzeArgs, DestructivePattern, Pack, Severity, extract_match_preview};
@@ -189,16 +181,17 @@ impl SnowflakeAnalyzer {
             }
         }
 
-        let summary = summaries.join("\n");
+        let summary_rows = summaries.join("\n");
         if unallowlisted.is_empty() {
             return SnowflakeAnalysisOutcome::AllowlistedOnly {
                 first_allowlisted: first_allowlisted
                     .expect("a fully allowlisted nonempty report retains its first evidence"),
                 finding_count,
-                summary,
+                summary: summary_rows,
             };
         }
 
+        let unallowlisted_count = unallowlisted.len();
         let selected_index = unallowlisted
             .iter()
             .position(|finding| finding_matches_primary(finding, &report.primary))
@@ -210,10 +203,17 @@ impl SnowflakeAnalyzer {
                     .map_or(0, |(index, _)| index)
             });
         let selected = unallowlisted.swap_remove(selected_index);
+        let summary = format!(
+            "{}\n\nSnowflake semantic analysis found {finding_count} guarded statement(s) in source order; {unallowlisted_count} still require approval:\n{summary_rows}",
+            selected
+                .pattern
+                .explanation
+                .unwrap_or(selected.pattern.reason),
+        );
         SnowflakeAnalysisOutcome::Deny {
             selected,
             finding_count,
-            unallowlisted_count: unallowlisted.len() + 1,
+            unallowlisted_count,
             summary,
             first_allowlisted,
         }
@@ -954,6 +954,14 @@ mod tests {
             } => {
                 assert_eq!(selected.pattern.name, Some("truncate-table"));
                 assert_eq!(first.finding.pattern.name, Some("drop-table"));
+                assert!(
+                    summary.starts_with(
+                        selected
+                            .pattern
+                            .explanation
+                            .expect("registered explanation")
+                    )
+                );
                 assert!(summary.contains("`drop-table` (allowlisted)"));
             }
             outcome => panic!("expected remaining denial, got {outcome:?}"),
@@ -1158,7 +1166,8 @@ mod tests {
                 selected, summary, ..
             } => {
                 assert!(selected.preview.contains("\r\n"));
-                assert!(!summary.contains(['\r', '\n']));
+                let summary_row = summary.lines().last().expect("summary row");
+                assert!(!summary_row.contains(['\r', '\n']));
                 assert!(selected.preview.ends_with("..."));
             }
             outcome => panic!("expected denial preview, got {outcome:?}"),

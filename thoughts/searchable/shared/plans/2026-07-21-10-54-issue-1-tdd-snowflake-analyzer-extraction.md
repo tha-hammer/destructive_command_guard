@@ -1480,7 +1480,7 @@ assertions, bounds, or lints to make a refactor pass.
       immutable p99 baseline, and CI comparison gate.
 - [x] Behavior 1 — Snowflake argv analysis behind `AnalyzeArgs`.
 - [x] Behavior 2 — pack-owned resolved SQL report interpretation.
-- [ ] Behavior 3 — evaluator outcome mapping and old policy removal.
+- [x] Behavior 3 — evaluator outcome mapping and old policy removal.
 - [ ] Behavior 4 — hook E2E, cross-platform, full-suite, and performance closure.
 
 1. Merge Phase 2 Issue #2 and inspect its actual pack outcome API.
