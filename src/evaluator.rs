@@ -7852,17 +7852,6 @@ fn sqlite_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_sqlite_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool, bool) {
-    let analysis = analyze_sqlite_cli_args(args);
-    (
-        analysis.code_values,
-        analysis.file_values,
-        analysis.reads_stdin_as_code,
-        analysis.has_unverified_file_source,
-    )
-}
-
 fn is_literal_pipeline_passthrough(command: &str) -> bool {
     command_tokens(command).is_some_and(|(executable, args)| executable == "cat" && args.is_empty())
 }
@@ -10039,23 +10028,6 @@ fn evaluator_nested_reference_path(
         return Err(dynamic_error.stable_reason().to_owned());
     }
     Ok(PathBuf::from(path))
-}
-
-#[cfg(test)]
-pub(crate) fn characterize_sqlite_nested_references(
-    payload: &str,
-) -> Result<Vec<(String, bool)>, String> {
-    database_nested_file_references("database.sqlite", payload, false).map(|references| {
-        references
-            .into_iter()
-            .map(|reference| {
-                (
-                    reference.path.to_string_lossy().into_owned(),
-                    reference.relative_to_parent,
-                )
-            })
-            .collect()
-    })
 }
 
 fn psql_payload_has_runtime_interpolation(payload: &str) -> bool {

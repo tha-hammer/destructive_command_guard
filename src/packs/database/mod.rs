@@ -27,7 +27,10 @@ pub mod redis;
 pub(crate) mod redis_analyzer;
 pub mod snowflake;
 pub mod sqlite;
-#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "production consumers are rewired in SQLite PR E refactor"
+)]
 pub(crate) mod sqlite_analyzer;
 pub mod supabase;
 

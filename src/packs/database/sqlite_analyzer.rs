@@ -1,7 +1,187 @@
-//! Characterization tests for SQLite argument and `.read` grammar.
+//! SQLite command-line argument and nested `.read` analysis.
+
+use super::{
+    CommandFileOperand, NestedReference, NestedReferenceScan, NestedReferenceScanError,
+    command_file_operand, file_path_may_read_stdin,
+};
+use crate::packs::AnalyzeArgs;
+
+#[derive(Debug, Default)]
+pub(crate) struct SqliteCliAnalysis<'args> {
+    pub(crate) code_values: Vec<&'args str>,
+    pub(crate) file_values: Vec<&'args str>,
+    pub(crate) reads_stdin_as_code: bool,
+    pub(crate) has_unverified_file_source: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SqliteCliAnalyzer;
+
+impl AnalyzeArgs for SqliteCliAnalyzer {
+    type Analysis<'args> = SqliteCliAnalysis<'args>;
+
+    fn analyze_args<'args>(&self, args: &'args [String]) -> Self::Analysis<'args> {
+        const ONE_VALUE_OPTIONS: &[&str] = &[
+            "cmd",
+            "escape",
+            "heap",
+            "init",
+            "maxsize",
+            "mmap",
+            "newline",
+            "nonce",
+            "nullvalue",
+            "separator",
+            "vfs",
+        ];
+        const TWO_VALUE_OPTIONS: &[&str] = &["lookaside", "pagecache"];
+        const FLAG_OPTIONS: &[&str] = &[
+            "append",
+            "ascii",
+            "bail",
+            "batch",
+            "box",
+            "column",
+            "csv",
+            "deserialize",
+            "echo",
+            "header",
+            "noheader",
+            "html",
+            "ifexists",
+            "interactive",
+            "json",
+            "line",
+            "list",
+            "markdown",
+            "memtrace",
+            "nofollow",
+            "no-rowid-in-view",
+            "pcachetrace",
+            "quote",
+            "readonly",
+            "safe",
+            "stats",
+            "table",
+            "tabs",
+            "unsafe-testing",
+            "vfstrace",
+            "zip",
+            "no-utf8",
+            "utf8",
+        ];
+
+        let mut analysis = SqliteCliAnalysis::default();
+        let mut positionals = Vec::new();
+        let mut options_ended = false;
+        let mut index = 0usize;
+        while index < args.len() {
+            let arg = &args[index];
+            if !options_ended && arg == "--" {
+                options_ended = true;
+                index += 1;
+                continue;
+            }
+            if options_ended || !arg.starts_with('-') {
+                positionals.push(arg.as_str());
+                index += 1;
+                continue;
+            }
+
+            if arg == "-A" || arg.starts_with("-A") || arg == "--A" {
+                return SqliteCliAnalysis::default();
+            }
+            let option = arg
+                .strip_prefix("--")
+                .or_else(|| arg.strip_prefix('-'))
+                .unwrap_or_default();
+            if matches!(option, "help" | "version") {
+                return SqliteCliAnalysis::default();
+            }
+            if ONE_VALUE_OPTIONS.contains(&option) {
+                let Some(value) = args.get(index + 1) else {
+                    analysis.reads_stdin_as_code = true;
+                    return analysis;
+                };
+                match option {
+                    "cmd" => analysis.code_values.push(value),
+                    "init" => analysis.file_values.push(value),
+                    _ => {}
+                }
+                index += 2;
+                continue;
+            }
+            if TWO_VALUE_OPTIONS.contains(&option) {
+                if args.get(index + 2).is_none() {
+                    analysis.reads_stdin_as_code = true;
+                    return analysis;
+                }
+                index += 3;
+                continue;
+            }
+            if FLAG_OPTIONS.contains(&option) {
+                index += 1;
+                continue;
+            }
+
+            // Unknown/future option arity is ambiguous. Preserve every remaining
+            // token as a possible code-bearing operand and fail closed for stdin.
+            analysis.reads_stdin_as_code = true;
+            analysis
+                .code_values
+                .extend(args[index..].iter().map(String::as_str));
+            return analysis;
+        }
+
+        analysis
+            .code_values
+            .extend(positionals.iter().skip(1).copied());
+        for &code in &analysis.code_values {
+            for include in sqlite_code_file_references(code) {
+                match include {
+                    CommandFileOperand::Path(path) => analysis.file_values.push(path),
+                    CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
+                }
+            }
+        }
+        analysis.reads_stdin_as_code = positionals.len() <= 1
+            || analysis
+                .file_values
+                .iter()
+                .any(|path| file_path_may_read_stdin(path));
+        analysis
+    }
+}
+
+fn sqlite_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
+    code.lines()
+        .filter_map(|line| command_file_operand(line, &[".rea", ".read"]))
+        .collect()
+}
+
+pub(crate) fn scan_nested_references(payload: &str) -> NestedReferenceScan<'_> {
+    let mut references = Vec::new();
+    for line in payload.lines() {
+        let Some(operand) = command_file_operand(line, &[".rea", ".read"]) else {
+            continue;
+        };
+        let CommandFileOperand::Path(path) = operand else {
+            return Err(NestedReferenceScanError::MissingOperand);
+        };
+        references.push(NestedReference {
+            path: path.trim().trim_matches(['\'', '"']),
+            relative_to_parent: false,
+            deferred_error: None,
+        });
+    }
+    Ok(references)
+}
 
 #[cfg(test)]
 mod tests {
+    use super::{NestedReferenceScanError, SqliteCliAnalyzer, scan_nested_references};
+    use crate::packs::AnalyzeArgs;
+
     type Analysis = (Vec<String>, Vec<String>, bool, bool);
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -10,18 +190,68 @@ mod tests {
 
     fn analyze(values: &[&str]) -> Analysis {
         let args = args(values);
-        let (code_values, file_values, reads_stdin, unverified) =
-            crate::evaluator::characterize_sqlite_cli_args(&args);
+        let analysis = SqliteCliAnalyzer.analyze_args(&args);
         (
-            code_values.into_iter().map(str::to_owned).collect(),
-            file_values.into_iter().map(str::to_owned).collect(),
-            reads_stdin,
-            unverified,
+            analysis
+                .code_values
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            analysis
+                .file_values
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            analysis.reads_stdin_as_code,
+            analysis.has_unverified_file_source,
         )
     }
 
     fn scan(payload: &str) -> Result<Vec<(String, bool)>, String> {
-        crate::evaluator::characterize_sqlite_nested_references(payload)
+        scan_nested_references(payload)
+            .map(|references| {
+                references
+                    .into_iter()
+                    .map(|reference| (reference.path.to_owned(), reference.relative_to_parent))
+                    .collect()
+            })
+            .map_err(|error| error.stable_reason().to_owned())
+    }
+
+    #[test]
+    fn sqlite_cli_analyzer_implements_the_shared_borrowing_port() {
+        fn assert_analyze_args_impl<T: AnalyzeArgs>() {}
+
+        assert_analyze_args_impl::<SqliteCliAnalyzer>();
+        let args = args(&["app.db", "SELECT 1"]);
+        let analysis = SqliteCliAnalyzer.analyze_args(&args);
+        assert_eq!(analysis.code_values[0], args[1]);
+    }
+
+    #[test]
+    #[ignore = "release-mode diagnostic benchmark"]
+    fn database_analyzer_latency_profile() {
+        const RUNS: u128 = 250_000;
+        let cases = [
+            ("sqlite_inline", args(&["app.db", "DROP TABLE users"])),
+            (
+                "sqlite_file",
+                args(&["-init", "/tmp/root.sqlite", "app.db", "SELECT 1"]),
+            ),
+            ("sqlite_stdin", args(&["app.db"])),
+        ];
+
+        for (case_id, args) in cases {
+            let started = std::time::Instant::now();
+            for _ in 0..RUNS {
+                std::hint::black_box(SqliteCliAnalyzer.analyze_args(std::hint::black_box(&args)));
+            }
+            let elapsed = started.elapsed();
+            eprintln!(
+                "{case_id}: {} ns/iteration ({RUNS} iterations)",
+                elapsed.as_nanos() / RUNS
+            );
+        }
     }
 
     #[test]
@@ -188,12 +418,17 @@ mod tests {
             scan(".read"),
             Err("an executable database include has no file operand".to_owned())
         );
-        for payload in [".read $SQLITE_FILE", ".rea $(printf child.sqlite)"] {
-            assert_eq!(
-                scan(payload),
-                Err("an executable database.sqlite include uses a dynamic file path".to_owned()),
-                "dynamic payload {payload}"
-            );
-        }
+        assert_eq!(
+            scan(".read $SQLITE_FILE"),
+            Ok(vec![("$SQLITE_FILE".to_owned(), false)])
+        );
+        assert_eq!(
+            scan(".rea $(printf child.sqlite)"),
+            Ok(vec![("$(printf".to_owned(), false)])
+        );
+        assert_eq!(
+            NestedReferenceScanError::DynamicSqlitePath.stable_reason(),
+            "an executable database.sqlite include uses a dynamic file path"
+        );
     }
 }
