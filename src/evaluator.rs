@@ -58,12 +58,13 @@ use crate::normalize::{
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
 use crate::packs::database::{
-    CommandFileOperand, DatabaseMetaDialect, NestedReferenceScanError, command_file_operand,
-    database_backslash_meta_fragments, file_path_may_read_stdin,
+    DatabaseMetaDialect, NestedReferenceScanError, database_backslash_meta_fragments,
+    file_path_may_read_stdin,
     mongodb_analyzer::{self, MongoCliAnalyzer},
     mysql_analyzer::{self, MysqlCliAnalyzer},
     psql_analyzer::{self, PsqlCliAnalyzer},
     redis_analyzer::RedisCliAnalyzer,
+    sqlite_analyzer::{self, SqliteCliAnalyzer},
 };
 use crate::packs::{
     AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
@@ -7621,7 +7622,9 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
         "mongo" | "mongosh" if MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mongodb")
         }
-        "sqlite3" if analyze_sqlite_cli_args(&args).reads_stdin_as_code => Some("database.sqlite"),
+        "sqlite3" if SqliteCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
+            Some("database.sqlite")
+        }
         "snow"
             if crate::packs::database::snowflake::analyze_snow_sql_args(&args)
                 .reads_stdin_as_code =>
@@ -7704,152 +7707,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct SqliteCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_sqlite_cli_args(args: &[String]) -> SqliteCliAnalysis<'_> {
-    const ONE_VALUE_OPTIONS: &[&str] = &[
-        "cmd",
-        "escape",
-        "heap",
-        "init",
-        "maxsize",
-        "mmap",
-        "newline",
-        "nonce",
-        "nullvalue",
-        "separator",
-        "vfs",
-    ];
-    const TWO_VALUE_OPTIONS: &[&str] = &["lookaside", "pagecache"];
-    const FLAG_OPTIONS: &[&str] = &[
-        "append",
-        "ascii",
-        "bail",
-        "batch",
-        "box",
-        "column",
-        "csv",
-        "deserialize",
-        "echo",
-        "header",
-        "noheader",
-        "html",
-        "ifexists",
-        "interactive",
-        "json",
-        "line",
-        "list",
-        "markdown",
-        "memtrace",
-        "nofollow",
-        "no-rowid-in-view",
-        "pcachetrace",
-        "quote",
-        "readonly",
-        "safe",
-        "stats",
-        "table",
-        "tabs",
-        "unsafe-testing",
-        "vfstrace",
-        "zip",
-        "no-utf8",
-        "utf8",
-    ];
-
-    let mut analysis = SqliteCliAnalysis::default();
-    let mut positionals = Vec::new();
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') {
-            positionals.push(arg.as_str());
-            index += 1;
-            continue;
-        }
-
-        if arg == "-A" || arg.starts_with("-A") || arg == "--A" {
-            return SqliteCliAnalysis::default();
-        }
-        let option = arg
-            .strip_prefix("--")
-            .or_else(|| arg.strip_prefix('-'))
-            .unwrap_or_default();
-        if matches!(option, "help" | "version") {
-            return SqliteCliAnalysis::default();
-        }
-        if ONE_VALUE_OPTIONS.contains(&option) {
-            let Some(value) = args.get(index + 1) else {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            };
-            match option {
-                "cmd" => analysis.code_values.push(value),
-                "init" => analysis.file_values.push(value),
-                _ => {}
-            }
-            index += 2;
-            continue;
-        }
-        if TWO_VALUE_OPTIONS.contains(&option) {
-            if args.get(index + 2).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 3;
-            continue;
-        }
-        if FLAG_OPTIONS.contains(&option) {
-            index += 1;
-            continue;
-        }
-
-        // Unknown/future option arity is ambiguous. Preserve every remaining
-        // token as a possible code-bearing operand and fail closed for stdin.
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    analysis
-        .code_values
-        .extend(positionals.iter().skip(1).copied());
-    for &code in &analysis.code_values {
-        for include in sqlite_code_file_references(code) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = positionals.len() <= 1
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn sqlite_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
-    code.lines()
-        .filter_map(|line| command_file_operand(line, &[".rea", ".read"]))
-        .collect()
 }
 
 fn is_literal_pipeline_passthrough(command: &str) -> bool {
@@ -9434,7 +9291,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.mongodb", value))
             .collect(),
-        "sqlite3" => analyze_sqlite_cli_args(args)
+        "sqlite3" => SqliteCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.sqlite", value))
@@ -9474,7 +9332,8 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.mongodb", value))
             .collect(),
-        "sqlite3" => analyze_sqlite_cli_args(args)
+        "sqlite3" => SqliteCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.sqlite", value))
@@ -9505,7 +9364,11 @@ fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
                 .analyze_args(args)
                 .has_unverified_file_source
         }
-        "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
+        "sqlite3" => {
+            SqliteCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
         "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
             .unverified_reason
             .is_some(),
@@ -9972,22 +9835,20 @@ fn database_nested_file_references(
             }
         }
         "database.sqlite" => {
-            for line in payload.lines() {
-                if let Some(operand) = command_file_operand(line, &[".rea", ".read"]) {
-                    let CommandFileOperand::Path(path) = operand else {
-                        return Err(NestedReferenceScanError::MissingOperand
-                            .stable_reason()
-                            .to_owned());
-                    };
-                    let path = path.trim().trim_matches(['\'', '"']);
-                    references.push(NestedDatabaseFile {
-                        path: evaluator_nested_reference_path(
-                            path,
-                            NestedReferenceScanError::DynamicSqlitePath,
-                        )?,
-                        relative_to_parent: false,
-                    });
+            let scanned = sqlite_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicSqlitePath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.snowflake" => {
