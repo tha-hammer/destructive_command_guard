@@ -60,6 +60,7 @@ use crate::normalize::{
 use crate::packs::database::{
     CommandFileOperand, DatabaseMetaDialect, NestedReferenceScanError, command_file_operand,
     database_backslash_meta_fragments, file_path_may_read_stdin,
+    mysql_analyzer::{self, MysqlCliAnalyzer},
     psql_analyzer::{self, PsqlCliAnalyzer},
     redis_analyzer::RedisCliAnalyzer,
 };
@@ -7613,7 +7614,7 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
         "psql" if PsqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.postgresql")
         }
-        "mysql" | "mariadb" if analyze_mysql_cli_args(&args).reads_stdin_as_code => {
+        "mysql" | "mariadb" if MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mysql")
         }
         "mongo" | "mongosh" if analyze_mongo_cli_args(&args).reads_stdin_as_code => {
@@ -7702,268 +7703,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct MysqlCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_mysql_cli_args(args: &[String]) -> MysqlCliAnalysis<'_> {
-    const LONG_VALUE_OPTIONS: &[&str] = &[
-        "authentication-oci-client-config-profile",
-        "bind-address",
-        "character-sets-dir",
-        "compression-algorithms",
-        "connect-timeout",
-        "database",
-        "default-auth",
-        "default-character-set",
-        "defaults-extra-file",
-        "defaults-file",
-        "defaults-group-suffix",
-        "delimiter",
-        "dns-srv-name",
-        "histignore",
-        "host",
-        "load-data-local-dir",
-        "login-path",
-        "max-allowed-packet",
-        "max-join-size",
-        "net-buffer-length",
-        "network-namespace",
-        "oci-config-file",
-        "otel_bsp_max_export_batch_size",
-        "otel_bsp_max_queue_size",
-        "otel_bsp_schedule_delay",
-        "otel_exporter_otlp_traces_certificates",
-        "otel_exporter_otlp_traces_client_certificates",
-        "otel_exporter_otlp_traces_client_key",
-        "otel_exporter_otlp_traces_compression",
-        "otel_exporter_otlp_traces_endpoint",
-        "otel_exporter_otlp_traces_headers",
-        "otel_exporter_otlp_traces_protocol",
-        "otel_exporter_otlp_traces_timeout",
-        "otel_log_level",
-        "otel_resource_attributes",
-        "plugin-authentication-kerberos-client-mode",
-        "plugin-dir",
-        "port",
-        "prompt",
-        "protocol",
-        "register-factor",
-        "select-limit",
-        "server-public-key-path",
-        "shared-memory-base-name",
-        "socket",
-        "ssl-ca",
-        "ssl-capath",
-        "ssl-cert",
-        "ssl-cipher",
-        "ssl-crl",
-        "ssl-crlpath",
-        "ssl-fips-mode",
-        "ssl-key",
-        "ssl-mode",
-        "ssl-session-data",
-        "tee",
-        "tls-ciphersuites",
-        "tls-sni-servername",
-        "tls-version",
-        "user",
-        "zstd-compression-level",
-    ];
-    const LONG_FLAG_OPTIONS: &[&str] = &[
-        "auto-rehash",
-        "auto-vertical-output",
-        "batch",
-        "binary-as-hex",
-        "binary-mode",
-        "column-names",
-        "column-type-info",
-        "commands",
-        "comments",
-        "compress",
-        "connect-expired-password",
-        "debug",
-        "debug-check",
-        "debug-info",
-        "disable-auto-rehash",
-        "disable-named-commands",
-        "enable-cleartext-plugin",
-        "force",
-        "get-server-public-key",
-        "html",
-        "i-am-a-dummy",
-        "ignore-spaces",
-        "line-numbers",
-        "local-infile",
-        "named-commands",
-        "no-auto-rehash",
-        "no-beep",
-        "no-defaults",
-        "no-login-paths",
-        "one-database",
-        "pager",
-        "plugin-authentication-webauthn-client-preserve-privacy",
-        "pipe",
-        "quick",
-        "raw",
-        "reconnect",
-        "safe-updates",
-        "show-warnings",
-        "sigint-ignore",
-        "silent",
-        "ssl",
-        "ssl-session-data-continue-on-failed-reuse",
-        "syslog",
-        "system-command",
-        "table",
-        "telemetry_client",
-        "unbuffered",
-        "verbose",
-        "vertical",
-        "wait",
-        "xml",
-    ];
-    const SHORT_VALUE_OPTIONS: &[char] = &['D', 'h', 'P', 'S', 'u'];
-    const SHORT_FLAG_OPTIONS: &[char] = &[
-        'A', 'B', 'C', 'E', 'f', 'G', 'H', 'i', 'n', 'N', 'q', 'r', 's', 't', 'U', 'v', 'w', 'X',
-    ];
-
-    let mut analysis = MysqlCliAnalysis::default();
-    let mut has_execute = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-?" | "--help" | "-V" | "--version")
-            || matches!(arg.as_str(), "--print-defaults" | "--otel-help")
-        {
-            return MysqlCliAnalysis::default();
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if matches!(name, "execute" | "init-command" | "init-command-add") {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                analysis.code_values.push(value);
-                has_execute |= name == "execute";
-                index += 1;
-                continue;
-            }
-            if LONG_VALUE_OPTIONS.contains(&name) {
-                let value = attached.or_else(|| args.get(index + 1).map(String::as_str));
-                if attached.is_none() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                if matches!(name, "defaults-file" | "defaults-extra-file") {
-                    analysis
-                        .file_values
-                        .push(value.expect("required option value was checked"));
-                }
-                index += 1;
-                continue;
-            }
-            if matches!(name, "password" | "password1" | "password2" | "password3")
-                || LONG_FLAG_OPTIONS.contains(&name)
-                || (name.starts_with("skip-") && attached.is_none())
-            {
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if option == 'e' {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                analysis.code_values.push(value);
-                has_execute = true;
-                index += 1;
-                continue;
-            }
-            if SHORT_VALUE_OPTIONS.contains(&option) {
-                if attached.is_empty() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if option == 'p' || (SHORT_FLAG_OPTIONS.contains(&option) && attached.is_empty()) {
-                index += 1;
-                continue;
-            }
-        }
-
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    for &code in &analysis.code_values {
-        for include in mysql_code_file_references(code) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = !has_execute
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn mysql_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
-    code.lines()
-        .flat_map(|line| line.split(';'))
-        .filter_map(|statement| command_file_operand(statement, &["source", "\\."]))
-        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -10162,7 +9901,8 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.postgresql", value))
             .collect(),
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args)
+        "mysql" | "mariadb" => MysqlCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.mysql", value))
@@ -10200,7 +9940,8 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.postgresql", value))
             .collect(),
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args)
+        "mysql" | "mariadb" => MysqlCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.mysql", value))
@@ -10231,7 +9972,11 @@ fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
                 .analyze_args(args)
                 .has_unverified_file_source
         }
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args).has_unverified_file_source,
+        "mysql" | "mariadb" => {
+            MysqlCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
         "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
         "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
         "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
@@ -10670,25 +10415,20 @@ fn database_nested_file_references(
             }
         }
         "database.mysql" => {
-            let statements = payload.lines().flat_map(|line| line.split(';')).chain(
-                database_backslash_meta_fragments(payload, DatabaseMetaDialect::MySql),
-            );
-            for statement in statements {
-                if let Some(operand) = command_file_operand(statement, &["source", "\\."]) {
-                    let CommandFileOperand::Path(path) = operand else {
-                        return Err(NestedReferenceScanError::MissingOperand
-                            .stable_reason()
-                            .to_owned());
-                    };
-                    let path = path.trim().trim_matches(['\'', '"']);
-                    references.push(NestedDatabaseFile {
-                        path: evaluator_nested_reference_path(
-                            path,
-                            NestedReferenceScanError::DynamicMysqlPath,
-                        )?,
-                        relative_to_parent: false,
-                    });
+            let scanned = mysql_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicMysqlPath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.mongodb" => {
@@ -15817,7 +15557,7 @@ mod tests {
         for args in [vec!["-D", "-e", "app"], vec!["--", "-e", "ignored"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
-                analyze_mysql_cli_args(&args).reads_stdin_as_code,
+                MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code,
                 "mysql option values and -- operands must not masquerade as -e"
             );
         }
@@ -15832,9 +15572,43 @@ mod tests {
 
         for args in [vec!["--version"], vec!["--help"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_mysql_cli_args(&args).reads_stdin_as_code);
+            assert!(!MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code);
             assert!(!analyze_mongo_cli_args(&args).reads_stdin_as_code);
         }
+    }
+
+    #[test]
+    fn mysql_and_mariadb_dispatch_through_the_same_cli_analyzer() {
+        let code_args = ["-e", "DROP TABLE users"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            code_argument_slots("mysql", &code_args),
+            code_argument_slots("mariadb", &code_args)
+        );
+
+        let include_args = ["-e", "source child.mysql"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file_argument_slots("mysql", &include_args),
+            file_argument_slots("mariadb", &include_args)
+        );
+        let missing_include_args = ["-e", "source"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert!(unverified_embedded_file_source(
+            "mysql",
+            &missing_include_args
+        ));
+        assert_eq!(
+            unverified_embedded_file_source("mysql", &missing_include_args),
+            unverified_embedded_file_source("mariadb", &missing_include_args)
+        );
+        assert_eq!(pipe_consumer_pack("mysql"), pipe_consumer_pack("mariadb"));
     }
 
     #[test]
