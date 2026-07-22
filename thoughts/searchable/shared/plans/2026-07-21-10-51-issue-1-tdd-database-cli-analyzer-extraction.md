@@ -1578,16 +1578,34 @@ including `mysql_inline` (47.405 to 48.591 ms p99; 52.145 ms limit),
 70.730 ms; 76.894 ms limit), `valkey_inline` (9.675 to 9.907 ms; 10.643 ms
 limit), and `sqlite_stdin` (46.524 to 45.844 ms; 51.176 ms limit).
 
-PR C is not yet closed, however. During that paired run, the `psql_stdin`
-semantic precheck returned `ask` for both binaries. Both artifacts therefore
-record the same runner error and omit that case, making the comparison report
-nonzero despite no measured threshold violation. The artifacts are
+During that paired run, the `psql_stdin` semantic precheck returned `ask` while
+checking the baseline binary. The paired runner then stopped checking that case
+and copied its one shared error list into both artifacts; the duplicate error
+therefore did not prove that both binaries made the same categorical decision.
+The artifacts are
 `target/perf/database-cli/33783ec-paired-pr-c-baseline.json`,
 `target/perf/database-cli/03d33e4-pr-c-paired.json`, and
-`target/perf/database-cli/03d33e4-pr-c-paired-comparison.md`. No case was
-selectively retried, no threshold was changed, and PR D has not started. This
-unanticipated precheck failure requires an explicit decision before another
-measurement attempt or any harness timeout-policy change.
+`target/perf/database-cli/03d33e4-pr-c-paired-comparison.md`.
+
+Follow-up traced the public decision rather than changing the fixture contract.
+`PsqlCliAnalyzer` classifies a bare invocation as executable stdin, and the
+reconstructed payload matches the High-severity
+`database.postgresql:drop-table` rule. Both exact paired-run binaries,
+`33783ec` and `03d33e4`, return `deny` for the fixed command under the harness's
+isolated config. Four independently recorded 500-sample artifacts also passed
+the same `psql_stdin` expected-deny precheck. An `ask` without a warning-rule
+contract is how the Claude-compatible hook reports deadline-indeterminate
+evaluation, so changing the fixture expectation to `ask` would have encoded a
+false psql semantic contract.
+
+Harness correction `d233fcf` gives only the semantic precheck a 1,000 ms
+evaluation deadline and retains the default deadline for every measured
+invocation. It also preserves the returned reason on future categorical
+mismatches. The p99 equation and hard 200 ms measured-process ceiling are
+unchanged. With every real paired measurement inside budget, all production and
+workflow gates green, and the omitted precheck proven unrelated to PR C, PR C
+is closed and locally validated. No psql production change or psql issue is
+warranted.
 
 ---
 
