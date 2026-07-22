@@ -7959,17 +7959,6 @@ fn analyze_mysql_cli_args(args: &[String]) -> MysqlCliAnalysis<'_> {
     analysis
 }
 
-#[cfg(test)]
-pub(crate) fn characterize_mysql_cli_args(args: &[String]) -> (Vec<&str>, Vec<&str>, bool, bool) {
-    let analysis = analyze_mysql_cli_args(args);
-    (
-        analysis.code_values,
-        analysis.file_values,
-        analysis.reads_stdin_as_code,
-        analysis.has_unverified_file_source,
-    )
-}
-
 fn mysql_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
     code.lines()
         .flat_map(|line| line.split(';'))
@@ -10762,23 +10751,6 @@ fn database_nested_file_references(
         _ => {}
     }
     Ok(references)
-}
-
-#[cfg(test)]
-pub(crate) fn characterize_mysql_nested_references(
-    payload: &str,
-) -> Result<Vec<(String, bool)>, String> {
-    database_nested_file_references("database.mysql", payload, false).map(|references| {
-        references
-            .into_iter()
-            .map(|reference| {
-                (
-                    reference.path.to_string_lossy().into_owned(),
-                    reference.relative_to_parent,
-                )
-            })
-            .collect()
-    })
 }
 
 fn evaluator_nested_reference_path(

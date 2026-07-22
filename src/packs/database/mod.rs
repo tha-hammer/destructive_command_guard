@@ -11,7 +11,10 @@
 
 pub mod mongodb;
 pub mod mysql;
-#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "production consumers are rewired in MySQL PR C refactor"
+)]
 pub(crate) mod mysql_analyzer;
 pub mod postgresql;
 #[allow(
