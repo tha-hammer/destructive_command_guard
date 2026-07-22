@@ -758,6 +758,10 @@ fn mongo_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() 
 
 fn assert_mongo_unverified_reason(command: &str) {
     let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_mongo_unverified_result(&result);
+}
+
+fn assert_mongo_unverified_result(result: &EvaluationResult) {
     assert_eq!(result.decision, EvaluationDecision::Deny);
     assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
     assert!(result.allowlist_override.is_none());
@@ -787,6 +791,19 @@ fn assert_mongo_unverified_reason(command: &str) {
 #[test]
 fn mongo_computed_load_keeps_its_exact_public_fail_closed_reason() {
     assert_mongo_unverified_reason("mongosh --eval 'load(path)'");
+}
+
+#[test]
+fn mongo_dynamic_load_in_resolved_file_keeps_its_exact_public_fail_closed_reason() {
+    let temp = tempfile::tempdir().expect("create MongoDB dynamic-load fixture directory");
+    std::fs::write(temp.path().join("root.js"), "load(path);\n")
+        .expect("write dynamic MongoDB root fixture");
+
+    for executable in ["mongo", "mongosh"] {
+        let command = format!("{executable} root.js");
+        let result = Eval::new(LayeredAllowlist::default()).eval_at_path(&command, temp.path());
+        assert_mongo_unverified_result(&result);
+    }
 }
 
 #[test]

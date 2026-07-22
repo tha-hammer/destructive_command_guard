@@ -1681,6 +1681,73 @@ may remain, but no Mongo CLI or JavaScript grammar implementation may remain.
 - The allowlist control and both explicit disconnect proofs pass.
 - Structural and full verification gates pass.
 
+### PR D implementation and validation status
+
+PR D's behavior commits are `486a24b` (Red characterization), `7b31d5e`
+(pack-owned analyzers), and `96939ce` (evaluator rewiring). The Red commit records
+that temporarily disconnecting the Mongo argv dispatch and the Mongo IN3 scanner
+separately made the static nested-file closure fail in the expected
+allow-versus-deny direction before both seams were restored. The closure suite
+now also executes a file containing only dynamic `load(path)` through both
+`mongo` and `mongosh`, pinning the exact High-severity
+`database.mongodb:stdin-unverified` public result at the resolver-time scanner
+boundary rather than only at inline `--eval` analysis.
+
+The anchored evaluator-definition search is empty. The reverse audit shows the
+argv analyzer and complete JavaScript lexer private to
+`mongodb_analyzer`; the evaluator calls only `MongoCliAnalyzer` and the narrow
+crate-visible `scan_nested_references` helper. The resolver-time MongoDB arm is
+dispatch plus evaluator-owned generic mapping only. `src/evaluator.rs` fell from
+22,194 lines at immediate pre-PR-D `46a0906` to 21,751 lines at `96939ce`, with
+no forwarding wrapper or duplicate grammar left behind.
+
+The pure Mongo analyzer tests, Mongo allowlist/closure tests, regression corpus,
+Linux all-target check, clippy with warnings denied, full Rust suite and
+doctests, format, explicit current-binary 356-case e2e suite, direct analyzer
+diagnostic, `database_cli` Criterion group, and `full_pipeline` heredoc
+benchmark passed. The Mongo direct analyzer measured 192 ns/iteration inline,
+105 ns file, and 14 ns stdin over 250,000 iterations. Criterion's absolute
+Mongo medians were 120.63 us inline, 122.79 us legacy inline, 105.00 us file,
+and 164.63 us stdin, all below the 500 us fast-path budget. The full-pipeline
+medians were 91 us safe Git, 99 us destructive Git, 132 us simple heredoc,
+823 us inline Python, and 5.451 ms medium heredoc, all below the 20 ms budget.
+Criterion's local historical cache reported broad cross-suite variance, including
+unchanged pre-Mongo analyzers; the exact isolated pre/post binary gate below is
+the attribution check and passed every case.
+
+The native Windows GNU library cross-check was attempted. The Rust target is
+installed, but this host lacks `x86_64-w64-mingw32-gcc`; `pwsh` is also absent.
+The local Windows and PowerShell gates therefore remain explicitly deferred to
+CI without changing their requirements.
+
+The process comparison used isolated release builds of exact immediate pre-PR-D
+`46a0906` and current production commit `96939ce`. An initially copied current
+artifact was rejected before measurement because it was byte-identical to the
+baseline. The current binary was rebuilt under the distinct
+`/tmp/dcg-pr-d-current.PsQfQL/target` directory. The valid pair is
+`be341acbf73b4d724782c7138ae9f6545fa60d6e1fc9bc2c356a0ba387148863`
+(baseline, 26,799,952 bytes) versus
+`a0d5d620fd4680d5c4998a2a8e38d9a324a6d86e93e88c2d847d56dac924f628`
+(current, 26,800,208 bytes), with `cmp` returning 1. Neither temporary worktree
+nor its artifacts was removed.
+
+One quiescent-host run used 30 warmups and 2,500 randomized adjacent
+baseline/current pairs per case. The corrected harness gave only semantic
+prechecks 1,000 ms; measured invocations retained the hard 200 ms ceiling and
+the unchanged `post_p99 <= max(pre_p99 * 1.10, pre_p99 + 0.50 ms)` equation.
+All 19 database cases passed. MongoDB results were `mongo_file` 20.089 to
+20.486 ms (22.098 ms limit), `mongo_inline` 25.057 to 24.787 ms (27.563 ms),
+`mongo_legacy_inline` 23.739 to 24.074 ms (26.113 ms), and `mongo_stdin`
+20.893 to 20.999 ms (22.982 ms). The other 15 cases, including the prior
+tail-noise sentinels and `psql_stdin`, also passed. The artifacts are
+`target/perf/database-cli/46a0906-paired-pr-d-baseline.json`,
+`target/perf/database-cli/96939ce-pr-d-paired.json`, and
+`target/perf/database-cli/96939ce-pr-d-paired-comparison.md`.
+
+With behavioral, ownership, correctness, and unchanged performance gates green,
+PR D is closed and locally validated. No MongoDB production or performance
+follow-up is warranted.
+
 ---
 
 ## PR E — SQLite extraction
