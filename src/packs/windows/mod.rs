@@ -35,6 +35,7 @@
 //! scanning committed `.ps1`/`.cmd` scripts in CI.
 
 pub mod filesystem;
+pub(crate) mod launcher_analyzer;
 pub mod misc;
 pub mod powershell;
 pub mod system;
