@@ -1,5 +1,182 @@
 # Plan Review Report: Issue #1 — Snowflake analyzer extraction behind `AnalyzeArgs`
 
+## Fresh Re-review — `270f276`
+
+**Plan reviewed:** `thoughts/searchable/shared/plans/2026-07-21-10-54-issue-1-tdd-snowflake-analyzer-extraction.md`
+
+**Committed code reviewed:** `270f27660afb359a6a013fa7458720fbced568a1`
+
+**Review type:** independent fresh-context re-review of the amended plan plus the
+committed implementation status of prior criticals C1, C2, and I1
+
+**Verdict:** ✅ **Ready for Implementation / revision accepted** — no critical
+plan defect remains. This verdict does **not** certify the current branch as
+implementation-complete or merge-ready: C1 remains a confirmed critical
+code-vs-plan gap and must pass the plan's unchecked rework gate before final
+acceptance.
+
+### Re-review Summary
+
+| Category | Plan status | `270f276` implementation status |
+|---|---|---|
+| Contracts | ✅ Sound | ❌ C1 rework required; C2 satisfied |
+| Interfaces / ownership | ✅ Sound | ✅ I1 satisfied |
+| Deadline promises | ✅ Sound | ✅ C2 satisfied |
+| Data models | ✅ Sound | ✅ Prior ownership/report findings satisfied |
+| Hook/API closure | ✅ Required work is explicit | ⚠️ Selected-preview oracle/formatting remains pending |
+| CodeCleanup gates | ✅ Sound | ⚠️ Remaining closure work must preserve the specified serial ordering |
+| Workflow closure | ✅ Binding gates are explicit | ⚠️ Two seam-disconnect proofs remain to be documented |
+
+### Prior Critical C1 — plan resolved; committed code not compliant
+
+The amended plan now places the 64 KiB promise at the correct boundary:
+
+- C2 contains only post-executable argv facts and no size promise
+  (`plan:683-690`).
+- C3 requires the raw `Command` length check against
+  `MAX_SNOWFLAKE_CLI_BYTES`, followed by
+  `UnverifiedSource(OVERSIZED_CLI_REASON)` before `AnalyzeArgs`
+  (`plan:692-698`).
+- Behavior 1 requires a call-order proof with zero Snowflake `command_tokens`,
+  dialect recovery, or `AnalyzeArgs` calls and explicitly rejects an
+  output-only denial assertion (`plan:1198-1206`).
+- The plan names the actual `270f276` ordering defect, requires the guard to
+  dominate **every** Snowflake argv-recovery path without suppressing other
+  database-pack flows, and forbids moving the raw bound into `AnalyzeArgs`
+  (`plan:1208-1214`).
+- The rework remains unchecked in implementation progress and zero recovery is
+  repeated in final acceptance (`plan:1526-1528,1591-1595`).
+
+That is a binding, testable rework gate and resolves the former plan-critical
+misplacement. The current code does not yet meet it:
+
+- The generic collector accepts commands up to 256 KiB
+  (`src/evaluator.rs:6460,6638-6642`).
+- Production invokes `collect_indirect_input_flows` before
+  `collect_dialect_snowflake_flows` (`src/evaluator.rs:12503-12518`).
+- Its command-node path reaches `command_argument_payloads`
+  (`src/evaluator.rs:7226-7232`), which calls `command_tokens` and then
+  `SnowflakeAnalyzer::analyze_args` without the 64 KiB Snowflake check
+  (`src/evaluator.rs:10102-10106`). The code/file slot helpers perform further
+  Snowflake analysis (`src/evaluator.rs:10547-10552,10584-10589,10600-10603`).
+- Pipeline/redirect recovery is also earlier and unguarded:
+  `indirect_flow_for_consumer` tokenizes/analyzes Snowflake consumers
+  (`src/evaluator.rs:7113-7129`), and `pipe_consumer_pack` does the same
+  (`src/evaluator.rs:7534-7552`).
+- Only the later dialect collector applies the required guard
+  (`src/evaluator.rs:10281-10296`).
+- Existing evaluator and real-hook tests assert the final deny/reason but not
+  zero recovery (`src/evaluator.rs:15997-16025`;
+  `tests/codex_hook_protocol.rs:1810-1848`).
+
+**Disposition:** C1 remains a critical implementation gap, not a residual plan
+defect. It does not block approval of the plan because the plan explicitly
+freezes the current implementation, leaves the rework unchecked, specifies the
+required ownership/order, and supplies a stronger acceptance oracle. Approval
+allows that planned rework to proceed; final acceptance remains blocked until
+it is implemented and proven.
+
+### Prior Critical C2 — resolved in plan and code
+
+The plan requires zero scans at entry exhaustion, at most one scan overall and
+exactly one only after entry Ready, a post-scan checkpoint before mapping every
+scanner variant, a checkpoint before every finding, and `Indeterminate` for
+every observed exhaustion (`plan:707-714,739-745`).
+
+Committed code follows that sequence exactly:
+
+- the private scanner/checkpoint seam is injectable and `FnMut`
+  (`src/packs/database/snowflake_analyzer.rs:74-86`);
+- the entry checkpoint precedes the sole scan
+  (`src/packs/database/snowflake_analyzer.rs:88-94`);
+- the post-scan checkpoint precedes matching `Safe`, `Unverified`, or `Match`
+  (`src/packs/database/snowflake_analyzer.rs:95-112`);
+- each finding begins with a checkpoint, and exhaustion carries the already
+  owned first allowlist evidence (`src/packs/database/snowflake_analyzer.rs:121-128`);
+- deterministic tests prove zero/one scan counts, Safe/Unverified post-scan
+  precedence, and mid-fold evidence retention
+  (`src/packs/database/snowflake_analyzer.rs:1200-1285`).
+
+**Disposition:** resolved; no residual C2 critical or warning.
+
+### Prior Critical I1 — resolved in plan and code
+
+The plan fixes the exact `pub(crate)` DTOs/signature and makes `'pack` the sole
+permitted output lifetime. Callback `AllowlistHit<'_>` values are invocation-
+scoped; retained evidence copies the layer and owns the reason; ranges,
+previews, summaries, and scanner reasons are owned (`plan:218-282,328-351`).
+
+Committed code satisfies that contract:
+
+- the analyzer and DTOs are `pub(crate)`, and the outcome contains only a
+  `&'pack DestructivePattern` plus owned ranges/strings and copied
+  `AllowlistLayer` (`src/packs/database/snowflake_analyzer.rs:10-62`);
+- the callback result is consumed locally, with `hit.layer` copied and
+  `hit.entry.reason.clone()` retained (`src/packs/database/snowflake_analyzer.rs:149-173`);
+- the public crate seam returns `SnowflakeAnalysisOutcome<'pack>`, not an
+  `'allowlist`-parameterized outcome (`src/packs/database/snowflake_analyzer.rs:54-62`);
+- the lifetime regression drops the source `AllowEntry` before reading the
+  retained reason (`src/packs/database/snowflake_analyzer.rs:880-899`).
+
+**Disposition:** resolved; no residual I1 critical or warning.
+
+### Remaining Noncritical Implementation Gates
+
+These are not new plan defects; the amended plan already records each as
+unchecked work before final acceptance:
+
+1. Add the exact `selected.statement_span` assertion to the equal-severity
+   fallback test (`plan:1529-1531,1635`).
+2. Thread the selected `matched_text_preview` into one distinct labeled hook
+   message segment and make the E2E oracle unable to pass from the raw command
+   or summary (`plan:1427-1445,1529-1532,1639`). At `270f276`, the existing
+   assertion at `tests/codex_hook_protocol.rs:1883` remains ambiguous and the
+   formatter path still drops the selected preview.
+3. Re-run and durably document independent red proofs for disconnected
+   `AnalyzeArgs` and resolved-payload dispatch (`plan:1531-1533,1596-1598,1640`).
+
+One nonblocking hardening note: C2's scripted checkpoint helper defaults a
+missing scripted state to Ready. The production control flow and explicit
+scan/lookup assertions already prove the required contract, so an exact
+checkpoint-call-count assertion would improve the test but is not required for
+approval.
+
+### CodeCleanup Plan-Hygiene Disposition
+
+The amendment passes the cleanup gates. It assigns one named preview bound and
+owner, keeps callback/deadline ordering explicit, requires guard dominance
+without changing other database-pack behavior, and addresses the evaluator
+boundary rather than adding a compatibility shim. No serialized values are
+renumbered, and the plan forbids moving the raw budget into decoded argv. The
+remaining implementation must preserve the specified short-circuit and error
+precedence; this review does not authorize cleanup or source edits.
+
+### Verification Performed
+
+- Read the complete amended plan, the complete prior review, and every required
+  CodeCleanup review module; no user customization directory exists.
+- Verified `HEAD == 270f27660afb359a6a013fa7458720fbced568a1` and inspected the
+  production call paths and DTO/checkpoint code directly.
+- `cargo test snowflake --lib`: **31 passed, 0 failed**.
+- `cargo test --test codex_hook_protocol raised_outer_limit_cannot_bypass_snowflake_inner_analysis_budget`:
+  **1 passed, 0 failed**.
+- No implementation source, performance artifact, or `scripts/__pycache__/`
+  content was modified.
+
+### Approval Status
+
+- [x] **Ready for Implementation / revision accepted** — no critical plan
+  issue remains; execute the explicit C1 and closure gates before final
+  acceptance.
+- [ ] **Needs Minor Revision** — not selected.
+- [ ] **Needs Major Revision** — not selected.
+
+---
+
+<details>
+<summary>Historical initial review at 5e6c2eb (superseded by the fresh re-review above)</summary>
+
+
 **Plan reviewed:** `thoughts/searchable/shared/plans/2026-07-21-10-54-issue-1-tdd-snowflake-analyzer-extraction.md`
 **Reviewed at commit:** `5e6c2ebf12151501505a8c10d3885ba3d72ab724` (matches the plan pin)
 **Review type:** Pre-implementation architectural review: contracts, interfaces, promises, data models, APIs, CodeCleanup gates, and workflow closure
@@ -250,3 +427,5 @@ Critical findings require a P1 tracking task under the review skill. The configu
 - [ ] **Ready for Implementation** — no critical issues
 - [ ] **Needs Minor Revision** — warnings only
 - [x] **Needs Major Revision** — resolve critical issues C1, C2, and I1, fold in the warnings, then re-review before any implementation begins
+
+</details>

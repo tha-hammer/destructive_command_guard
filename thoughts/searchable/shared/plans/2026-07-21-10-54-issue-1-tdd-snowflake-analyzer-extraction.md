@@ -6,10 +6,13 @@
 **Grounding spec:** `specs/detection-engine.domain.md` §8 and §10
 **Git commit at planning:** `5e6c2ebf12151501505a8c10d3885ba3d72ab724`
 **Branch at planning:** `architecture-consolidation`
-**Status:** implementation in progress on `phase3-snowflake-analyzer` at
-`1737734d8f59937ab134ca6eefa3bbef9793e881`; Phase 2 is present on this base,
-the reviewed Redis contract is frozen at `9e10381`, and the implementation
-inventory and pre-extraction baseline below are complete.
+**Status:** the fresh independent re-review accepted this amended plan as Ready
+for Implementation / revision accepted against
+`270f27660afb359a6a013fa7458720fbced568a1`. The authorized C1 rework and
+noncritical closure work are now implemented and verified in the evidence below;
+post-implementation review and merge authority remain with the orchestrator.
+Phase 2 is present, the reviewed Redis contract is frozen at `9e10381`, and the
+implementation inventory and pre-extraction baseline below are complete.
 
 **Review applied:** `thoughts/searchable/shared/plans/2026-07-21-10-54-issue-1-tdd-snowflake-analyzer-extraction-REVIEW.md`
 
@@ -19,9 +22,12 @@ Move the Snowflake-specific SQL report interpretation currently embedded in
 `src/evaluator.rs:12170-12305` into
 `src/packs/database/snowflake_analyzer.rs`, while preserving every observable
 allow, deny, allowlist, unverified, deadline, attribution, span-preview, summary,
-and remediation behavior, except for one deliberate fail-closed correction:
+and remediation behavior, except for two deliberate closure corrections:
 deadline exhaustion during the bounded SQL scan must now win before any scanner
-result (including `Safe`) is mapped.
+result (including `Safe`) is mapped, and the already-produced selected
+`matched_text_preview` must reach the Claude-compatible hook message through one
+distinct labeled segment instead of being dropped before serialization. The
+latter changes message content only, not the JSON field shape.
 
 The new `SnowflakeAnalyzer` must implement the exact reviewed shared
 `AnalyzeArgs` port that lands with the Redis extraction. Its CLI-argument fact record identifies inline SQL,
@@ -31,8 +37,9 @@ payload reports. The evaluator remains responsible for shell parsing, indirect
 flow construction, source resolution, allowlist state accumulation, and final
 `PatternMatch` / `EvaluationResult` construction.
 
-This is an extraction plus the explicitly approved fail-closed scanner-deadline
-precedence correction, not a rule-taxonomy or scanner-detection change.
+This is an extraction plus the explicitly specified fail-closed scanner-deadline
+precedence and hook-preview closure corrections, not a rule-taxonomy or
+scanner-detection change.
 Existing Snowflake regex metadata and the bounded SQL lexer/classifier remain in
 `src/packs/database/snowflake.rs`; the new module composes those pack-owned
 facilities into the analyzer boundary consumed by the evaluator.
@@ -140,14 +147,13 @@ No cluster may resolve an `evaluator.rs` conflict by duplicating a helper or by
 leaving a compatibility wrapper. The Agent Mail queue, rather than line-number
 ownership, determines integration order after the Redis contract PR.
 
-## Implementation Signature Inventory — `1737734`
+## Post-Phase-2 Implementation Signature Inventory — `270f276`
 
-The implementation branch intentionally remains rooted at the coordinated
-`architecture-consolidation` tip while the Phase 3 branches are developed in
-parallel. Phase 2's declarations are compiled on this base. Redis PR A is not an
-ancestor of this worktree, so Behavior 1 adds the one shared declaration below
-to `src/packs/mod.rs` verbatim from reviewed commit `9e10381`; it does not add a
-Snowflake-local trait. Merge sequencing will retain one copy of this declaration.
+This is the exact compiled inventory at the current implementation tip. Phase 2's
+pack/allowlist declarations are present, and the one shared declaration below is
+imported verbatim from reviewed Redis commit `9e10381`; there is no
+Snowflake-local trait. This inventory was the blocking contract before Behavior
+2 and is re-audited here before fresh plan review.
 
 ### Shared Redis port (exact reviewed declaration)
 
@@ -211,18 +217,21 @@ state and therefore cannot represent its report as a single
 ### Snowflake resolved-payload seam (binding implementation declarations)
 
 ```rust
+#[derive(Debug, Clone)]
 pub(crate) struct SnowflakeFinding<'pack> {
-    pub pattern: &'pack DestructivePattern,
-    pub statement_span: Range<usize>,
-    pub preview: String,
+    pub(crate) pattern: &'pack DestructivePattern,
+    pub(crate) statement_span: Range<usize>,
+    pub(crate) preview: String,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct SnowflakeAllowlistEvidence<'pack> {
-    pub finding: SnowflakeFinding<'pack>,
-    pub layer: AllowlistLayer,
-    pub reason: String,
+    pub(crate) finding: SnowflakeFinding<'pack>,
+    pub(crate) layer: AllowlistLayer,
+    pub(crate) reason: String,
 }
 
+#[derive(Debug)]
 pub(crate) enum SnowflakeAnalysisOutcome<'pack> {
     Safe,
     Deny {
@@ -246,15 +255,27 @@ pub(crate) enum SnowflakeAnalysisOutcome<'pack> {
     },
 }
 
-pub(crate) fn analyze_resolved_payload<'pack, 'allowlist>(
-    &self,
-    pack: &'pack Pack,
-    payload: &str,
-    templating: SnowflakeTemplating,
-    retain_comments: bool,
-    allowlist_lookup: impl FnMut(&str) -> Option<AllowlistHit<'allowlist>>,
-    deadline: Option<&Deadline>,
-) -> SnowflakeAnalysisOutcome<'pack>;
+impl SnowflakeAnalyzer {
+    pub(crate) fn analyze_resolved_payload<'pack, 'allowlist>(
+        &self,
+        pack: &'pack Pack,
+        payload: &str,
+        templating: SnowflakeTemplating,
+        retain_comments: bool,
+        allowlist_lookup: impl FnMut(&str) -> Option<AllowlistHit<'allowlist>>,
+        deadline: Option<&Deadline>,
+    ) -> SnowflakeAnalysisOutcome<'pack> {
+        self.analyze_resolved_payload_with(
+            pack,
+            payload,
+            templating,
+            retain_comments,
+            allowlist_lookup,
+            super::snowflake::scan_sql_report_with_options,
+            || deadline.is_some_and(Deadline::is_exceeded),
+        )
+    }
+}
 ```
 
 `'pack` is the sole output lifetime. Finding ranges and previews, scanner
@@ -280,15 +301,16 @@ remain private.
 - A synthetic `snowflake_safe` p99 of 50.01 ms was rejected by the exact
   relative-plus-absolute comparison, whose computed limit was 12.256 ms.
 
-## Provisional Shared Port Dependency
+## Resolved Shared Port Dependency
 
-The database CLI plan currently proposes a pack-owned port in
-`src/packs/mod.rs`, but its draft `&self` receiver plus GAT bound does not by
-itself express an analyzer borrow. This plan therefore does not reproduce or
-freeze that provisional Rust declaration.
+The Redis contract-setting extraction resolved the receiver ambiguity before
+Snowflake imported the port. The exact declaration is reproduced in the
+inventory above and compiled at `src/packs/mod.rs:62-69`: the receiver is
+`&self`, `args` is `&'args [String]`, and the output may borrow argv only. The
+`Self: 'args` GAT bound constrains the implementing type; it does not make the
+receiver `&'args self`.
 
-After the Redis extraction is merged and reviewed, Snowflake reuses the merged
-trait verbatim. Only these semantic facts are fixed now:
+The resulting Snowflake contract is:
 
 ```text
 SnowflakeAnalyzer implements the one merged AnalyzeArgs trait
@@ -297,17 +319,16 @@ all SnowSqlCliAnalysis borrowed fields derive from the &'args [String] input
 ```
 
 The trait name, receiver, generic associated type, borrowed `&[String]` input,
-and fact-record output must match the reviewed merged Redis implementation. For
-Snowflake, every borrowed fact is derived from `args`; unless the merged trait
-deliberately uses `&'args self`, `SnowSqlCliAnalysis<'args>` makes no promise
-that it borrows the analyzer. Do not introduce a second trait or a raw-command
-overload.
+and fact-record output match the reviewed Redis implementation verbatim. Every
+borrowed Snowflake fact derives from `args`; `SnowSqlCliAnalysis<'args>` makes no
+analyzer-receiver lifetime claim. Do not introduce a second trait or a
+raw-command overload.
 
 ## Binding Resolved-Payload Ownership Contract
 
-The exact post-Phase-2 Rust vocabulary is intentionally not guessed here. The
-following ownership and visibility rules are binding inputs to the post-rebase
-signature inventory:
+The exact post-Phase-2 Rust vocabulary is fixed in the compiled signature
+inventory above. The following ownership and visibility rules are binding and
+are audited against those declarations:
 
 | Value crossing `SnowflakeAnalyzer::analyze_resolved_payload` | Binding representation rule |
 |---|---|
@@ -322,12 +343,11 @@ signature inventory:
 | Rendered multi-finding summary | Owned `String` (or owned summary rows rendered once in the analyzer); it cannot borrow the payload. |
 | Output lifetimes | No allowlist, callback, argv, payload, or project-path lifetime may escape. If merged Phase 2 metadata is borrowed, `'pack` is the sole permitted output lifetime. |
 
-The inventory must paste the exact compiled Rust DTOs and method signature into
-this plan and demonstrate that they realize this table before Behavior 2 starts.
-Provisional names in this plan
-(`SnowflakeAnalysisOutcome`, `AllowlistEvidence`, `RegisteredRuleEvidence`) are
-semantic placeholders only and must be replaced by merged Phase 2 names where
-their contracts are equivalent.
+The inventory above pastes the exact compiled Rust DTOs and method signature.
+`SnowflakeFinding`, `SnowflakeAllowlistEvidence`, and
+`SnowflakeAnalysisOutcome` are the binding implemented names, not provisional
+placeholders. They realize this table without carrying callback, allowlist,
+argv, payload, path, or deadline borrows into the outcome.
 
 The PRD notation `AnalyzeArgs(command) -> Option<PatternMatch>` is the
 end-to-end promise, not a literal Rust return type. A pack module must not depend
@@ -516,17 +536,18 @@ flowchart LR
 - `OUT3` is a semantic interface name, not permission to add a new public API.
   Implement it with the exact merged Phase 2 by-name helper/outcome vocabulary
   if one exists; otherwise keep the registered-rule lookup module-private.
-- No hook-wire or `handle_evaluation_request` contract changes in this plan; the
-  hook is only the external caller used to prove closure through `IN1`.
+- No hook JSON field-shape or `handle_evaluation_request` decision-contract
+  change is permitted. The existing matched preview must be threaded into one
+  distinct labeled segment of `permissionDecisionReason` so the hook can prove
+  the already-modeled selected preview was not dropped.
 
 ## Planned Interface & Contract Grammar
 
 The grammar uses the same plan-level EBNF style as the cited domain specs. Names
-such as `AllowlistedOnly` describe required semantic variants; implementation
-must adopt the exact merged Phase 2 Rust names where equivalent rather than fork
-that vocabulary. In particular, `IN4` is semantic/provisional until the
-post-rebase Rust signature inventory is complete; it is not a guessed Phase 2
-signature.
+such as `AllowlistedOnly` describe the binding implemented semantic variants and
+must remain aligned with the exact post-Phase-2 inventory above rather than fork
+that vocabulary. `IN4` is backed by that exact compiled signature; the grammar
+is a semantic projection of it, not a guessed Phase 2 signature.
 
 ```ebnf
 (* vocabulary and values *)
@@ -686,7 +707,7 @@ C5 = governs IN4_AnalyzeResolvedPayload
      requires  payload is already resolved and rendering facts were proven by IN2/IN3
      requires  pack is the owning database.snowflake metadata
      ensures   entry Exhausted returns Indeterminate with zero OUT2 scanner invocations
-     ensures   entry Ready permits exactly one OUT2 scanner invocation and never more than one
+     ensures   scanner invocation count is at most one overall and exactly one only after entry Ready
      ensures   result contains pack-domain facts only
      invariant analyzer performs no filesystem/environment access and constructs no
                evaluator-owned PatternMatch or EvaluationResult ;
@@ -996,8 +1017,10 @@ and deny-wins continuation. -->
 ## Non-Goals
 
 - No rule, severity, explanation, suggestion, scanner bound, or allowlist
-  semantic change. The only intentional edge correction is C8's fail-closed
-  post-scan deadline precedence.
+  semantic change. The intentional corrections are C8's fail-closed post-scan
+  deadline precedence and carrying the existing selected preview into a labeled
+  segment of the existing hook message; neither changes the hook JSON field
+  shape.
 - No change to Snowflake shell-dialect recovery, pack forcing, exact-client
   attribution, or indirect source discovery.
 - No filesystem or environment lookup from the analyzer module.
@@ -1175,8 +1198,19 @@ The 64 KiB case is deliberately absent from direct `AnalyzeArgs` tests. Add or
 retain an evaluator-owned characterization proving that a raw command longer
 than `MAX_SNOWFLAKE_CLI_BYTES` emits
 `UnverifiedSource(OVERSIZED_CLI_REASON)` before argv recovery, plus the existing
-real-hook outer-limit/inner-limit test. A decoded-argv cap would be a separate
-detection change and is out of scope.
+real-hook outer-limit/inner-limit test. The call-order proof must show that no
+Snowflake `command_tokens`, dialect argv recovery, or `AnalyzeArgs` invocation
+occurs for the over-budget command; an output-only denial assertion is not
+sufficient. A decoded-argv cap would be a separate detection change and is out
+of scope.
+
+The `270f276` audit found code rework is still required after fresh re-review:
+`collect_indirect_input_flows` currently reaches `command_argument_payloads`
+and calls `SnowflakeAnalyzer::analyze_args` before the later guard in
+`collect_dialect_snowflake_flows`. Hoist or propagate the evaluator-owned C3
+guard so it dominates **every** Snowflake argv-recovery path while preserving
+independent flow collection for other enabled database packs. Do not move the
+raw-byte bound into `AnalyzeArgs`.
 
 ### Files
 
@@ -1392,15 +1426,21 @@ hook with only `database.snowflake` enabled, evaluate
   `ruleId == "database.snowflake:drop-table"`, and
   `severity == "critical"`;
 - `permissionDecisionReason` contains the selected `DROP TABLE prod.users`
-  preview, the exact two-finding source-order summary header, and the
-  `drop-table` row before the `delete-all` row;
+  preview in a distinct `Matched statement: ...` segment, the exact two-finding
+  source-order summary header, and the `drop-table` row before the `delete-all`
+  row. The test must isolate the labeled segment; finding the same SQL in the raw
+  `Command:` line or a summary row is not a selected-preview oracle;
 - the remediation object is present, its explanation retains the selected rule
   explanation/summary, and `allowOnceCommand` has the existing
   `dcg allow-once ` prefix.
 
 This is a hook serialization assertion, not a new hook field or wire-version
-change. The selected preview is observed in the existing reason/explanation
-text, while pack/rule/severity/remediation use their existing JSON fields.
+change. Thread `PatternInfo::matched_text_preview` through `HookOutputAdapter`
+and the denial formatter, and emit the optional labeled segment inside the
+existing `permissionDecisionReason`; pack/rule/severity/remediation continue to
+use their existing JSON fields. Add formatter coverage proving the segment is
+absent when no preview exists. Do not synthesize the segment from the raw
+command or rerender it from summary text.
 
 Add focused Snowflake cases to the existing `benches/hook_latency.rs` benchmark
 rather than creating another Criterion harness:
@@ -1482,6 +1522,14 @@ assertions, bounds, or lints to make a refactor pass.
 - [x] Behavior 2 — pack-owned resolved SQL report interpretation.
 - [x] Behavior 3 — evaluator outcome mapping and old policy removal.
 - [x] Behavior 4 — hook E2E, cross-platform, full-suite, and performance closure.
+- [x] Review-directed C1 call-order rework — the evaluator-owned raw-byte guard
+      now emits the stable oversized unverified flow before either collector and
+      disables every Snowflake token/argv recovery path while preserving other
+      database flows (`7a99ace`).
+- [x] Review-warning closure — the equal-severity test asserts the exact selected
+      statement span, hook denials carry a distinct labeled selected preview with
+      an unambiguous E2E oracle, and both analyzer seams have independent durable
+      disconnect/red proofs (`7a99ace`, `9f3e13a`, `20198a8`).
 
 Behavior 4 verification completed on 2026-07-22. The unchanged CI comparator
 passed the isolated 30/300 process run with Snowflake p99 values of 8.71 ms
@@ -1494,6 +1542,50 @@ the unisolated shared store/load made the base miss its own committed limits.
 The final Criterion run used an isolated Cargo target to avoid sibling-worktree
 artifact collisions and measured the three in-process Snowflake cases at
 102.54 us, 139.64 us, and 106.20 us, respectively.
+
+### C1 rework and review-warning closure evidence — 2026-07-22
+
+- Strict C1 RED: before the guard rework,
+  `cargo test snowflake_cli_input_over_the_inner_budget_fails_closed --lib`
+  reached the public evaluator but observed
+  `SnowflakeArgvRecoveryCounts { command_tokens: 1, dialect_recovery: 0,
+  analyze_args: 4 }` instead of zero.
+- C1 GREEN: the same test now covers direct-command, pipeline, and redirect
+  forms and observes zero command tokenization, dialect recovery, and
+  `AnalyzeArgs` calls for every oversized Snowflake command. The adjacent
+  `oversized_snowflake_guard_preserves_other_database_flows` test still maps an
+  independent PostgreSQL payload to `database.postgresql:drop-table` while the
+  Snowflake recovery counts remain zero.
+- Equal-severity GREEN: the analyzer fallback test asserts
+  `selected.statement_span == expected_fallback_span` in addition to the rule,
+  header, and remediation.
+- Hook RED/GREEN: the real hook E2E initially failed because no line began with
+  `Matched statement: `. It now extracts that independently labeled line and
+  requires the exact value `Matched statement: DROP TABLE prod.users;`; hook
+  goldens lock the same message-shape change without adding a JSON field.
+- Independent `AnalyzeArgs` seam RED: temporarily replacing only the evaluator
+  call to `SnowflakeAnalyzer::analyze_args` with a default analysis made
+  `cargo test snowflake_cli_semantics_cover_inline_stdin_files_and_nested_sources --lib`
+  fail because expected Snowflake attribution became `database.postgresql`.
+- Independent resolved-payload seam RED: temporarily replacing only
+  `SnowflakeAnalyzer::analyze_resolved_payload_with` with `Safe` made the same
+  public closure test fail because expected `database.snowflake` attribution
+  became `None`. Both temporary mutations were restored; the connected closure
+  test then passed.
+- Final native gates: `cargo fmt --check`, `cargo check --all-targets`,
+  `cargo clippy --all-targets -- -D warnings`, full `cargo test`,
+  `cargo build --release`, and `./scripts/e2e_test.sh` all passed. E2E passed
+  356/356 checks. Criterion measured the Snowflake safe, destructive, and
+  fail-closed cases at 97.856-101.82 us, 126.09-127.26 us, and
+  101.85-102.51 us, respectively.
+- The isolated 30/300 process run passed the unchanged eight-case CI comparator.
+  Snowflake p99 values were 7.97 ms (safe; 12.26 ms limit), 22.28 ms
+  (destructive; 22.38 ms limit), and 24.07 ms (unverified; 29.10 ms limit).
+  The pre-existing untracked `perf-current-snowflake.json` was not touched.
+- The Windows target is installed, but this host cannot execute the documented
+  cross-check because `x86_64-w64-mingw32-gcc` is not installed; Cargo stopped
+  in `aws-lc-sys` tool discovery before compiling project code. The earlier
+  Behavior 4 Windows verification remains the available platform evidence.
 
 1. Merge Phase 2 Issue #2 and inspect its actual pack outcome API.
 2. Merge/review Redis PR A, confirm its analyzer-lifetime decision, and import
@@ -1542,12 +1634,15 @@ of the shared contract.
 - Safe, destructive, all-allowlisted, primary-only-allowlisted, unverified,
   malformed-report structure, last-equal-severity selection, every deadline
   checkpoint, inline, stdin, file, nested-source, obfuscated, and raw-command
-  oversized behaviors are covered.
+  oversized behaviors are covered, including zero Snowflake argv-recovery calls
+  when the raw command is over budget.
 - The closure test proves the public evaluator crosses both new analyzer seams;
   independently disconnecting `AnalyzeArgs` and resolved-payload dispatch makes
   it fail.
 - A destructive multi-finding real-hook test locks serialized pack/rule,
-  severity, selected preview/summary ordering, and remediation.
+  severity, the distinct labeled selected-preview segment, summary ordering,
+  and remediation; the assertion cannot pass from the raw command or summary
+  row alone.
 - Existing rule names, severities, explanations, suggestions, previews, and
   source-ordered summaries remain byte-for-byte equivalent where asserted.
 - Format, check, clippy, regression corpus, full tests, hook E2E, Windows compile,
@@ -1557,49 +1652,51 @@ of the shared contract.
   PRs through a whole-file `src/evaluator.rs` Agent Mail reservation and a
   documented rebase/handoff.
 
+## Critical Resolution and Code-Rework Audit — `270f276`
+
+This author-side audit records whether the already-present implementation meets
+each amended critical contract. It is evidence for the fresh review, not an
+approval decision.
+
+| Critical | Binding plan resolution | Current implementation evidence | Code-vs-plan verdict |
+|---|---|---|---|
+| C1 — raw 64 KiB ownership | C2 and direct `AnalyzeArgs` tests contain no oversized-argv promise. C3 requires `command.len()` against `MAX_SNOWFLAKE_CLI_BYTES` and `UnverifiedSource(OVERSIZED_CLI_REASON)` before every Snowflake argv-recovery path. | `src/evaluator.rs:12627-12658` now computes the raw-byte result before either collector, seeds the stable oversized Snowflake unverified flow, disables Snowflake recovery throughout the generic collector, and skips dialect recovery. `snowflake_cli_input_over_the_inner_budget_fails_closed` observes zero token/dialect/`AnalyzeArgs` calls for direct, pipeline, and redirect forms; `oversized_snowflake_guard_preserves_other_database_flows` proves PostgreSQL remains unchanged. | **resolved-by-7a99ace** — C3 dominates every Snowflake argv-recovery path and the zero-recovery oracle is green. |
+| C2 — scanner/deadline precedence | C5 says at most one scan overall and exactly one only after entry Ready. C8 requires entry, post-scan-before-any-variant, and per-finding checkpoints; any Exhausted result is Indeterminate. | The deterministic `FnMut` scan/checkpoint seam is at `src/packs/database/snowflake_analyzer.rs:74-86`; entry zero-scan, the sole scan, post-scan checkpoint, and per-finding checkpoint are at `88-128`. Scripted zero/one-scan, mid-fold evidence, and Safe/Unverified precedence tests are at `1200-1285`. | **resolved-by-existing-code** — no code rework needed. |
+| I1 — ownership-safe resolved-payload seam | The exact `pub(crate)` DTOs and method signature are binding above. Callback `AllowlistHit<'allowlist>` never escapes; `'pack` is the sole output lifetime; ranges, previews, summaries, scanner reasons, and allowlist layer/reason snapshots are owned; the callback is `FnMut`. | The compiled DTOs/signature are at `src/packs/database/snowflake_analyzer.rs:12-62`; each allowlist hit is copied/cloned into owned evidence at `163-173`. The lifetime test drops the source `AllowEntry` before reading the outcome at `880-899`. | **resolved-by-existing-code** — no code rework needed. |
+
 ## Review Amendment Traceability
 
-| Review finding | Plan amendment / proof |
-|---|---|
-| ❌ Raw 64 KiB bound assigned to argv | C2 removes it; C3 and Behavior 1 keep exact raw-command bytes/reason before argv recovery and retain the real-hook outer/inner-limit test. |
-| ❌ Scanner/deadline precedence | C5/C8 choose entry → one scan → post-scan → per-finding fail-closed precedence, reflected in both diagrams and deterministic tests. |
-| ⚠️ Preview/summary ownership | One named 80-character pack-neutral renderer; explicit flattened summary/allowlist versus preserved selected preview contracts and tests. |
-| ❌ Resolved-payload lifetimes/ownership | Binding ownership table plus mandatory exact post-Phase-2 signature inventory; callback hits cannot escape and carried allowlist evidence is owned. |
-| ⚠️ Shared GAT analyzer lifetime | Redis dependency must resolve receiver borrowing; Snowflake promises argv-only borrowing unless the merged trait deliberately says otherwise. |
-| ⚠️ Internal `snowflake.rs` caller/docs | Behavior 1 rewires `powershell_dynamic_snow_sql_target`, updates docs, accepts/documents the bounded same-domain sibling dependency, and bans the free function repository-wide. |
-| ⚠️ Mid-iteration deadline seam | Private `FnMut` probe scripts Ready/Ready/Ready/Exhausted and asserts scan/lookup order plus carried first evidence. |
-| ⚠️ Equal-severity oracle | Last source-ordered maximum-severity remaining finding wins; rule/span/header/remediation are asserted. |
-| ⚠️ Non-operational p99 | Existing process harness gains three Snowflake cases, immutable 30/300 baseline, numeric relative + 50 ms caps, and blocking CI p99 comparison. |
-| ⚠️ Report invariants | Nonempty, primary membership, source order, and stable equal-position input order are validated; malformed reports are Unverified. |
-| ⚠️ Incomplete AG2 | Grammar now distinguishes the Snowflake projection from the complete `EvaluationResult`; untouched fields are characterized. |
-| ⚠️ Missing destructive hook E2E | Behavior 4 adds a real multi-finding serialized denial covering pack/rule/severity/preview-summary/remediation. |
-| ⚠️ Both seams not independently proved | Workflow closure requires separate temporary disconnect/red proofs for `AnalyzeArgs` and resolved-payload dispatch. |
-| ⚠️ CodeCleanup duplicate-literal risk | The same single preview owner/named bound closes the Maintainability Recovery and Named Constants warning; fold effects remain serial and control predicates pure. |
+| Review finding | Binding plan amendment | Current implementation / closure evidence |
+|---|---|---|
+| ❌ Raw 64 KiB bound assigned to argv | C2 removes it; C3 and Behavior 1 require exact raw-command bytes/reason before **all** Snowflake argv recovery and a zero-recovery call-order proof. | Resolved in `7a99ace`: the evaluator checks raw bytes before both collectors, emits `OVERSIZED_CLI_REASON`, suppresses all Snowflake recovery, and preserves other DB flows. The direct/pipeline/redirect oracle observes zero recovery calls. |
+| ❌ Scanner/deadline precedence | C5/C8 choose entry → at most one scan → post-scan → per-finding fail-closed precedence. | `snowflake_analyzer.rs:74-128,1200-1285`. |
+| ⚠️ Preview/summary ownership | One named 80-character pack-neutral renderer; summary/allowlist previews flatten newlines after truncation while selected previews preserve them; accumulator span remains `None`. | Single owner `src/packs/mod.rs:71-112`; Snowflake use/tests `snowflake_analyzer.rs:151-180,1134-1197`; mapping keeps `matched_span: None` at `evaluator.rs:12118`. |
+| ❌ Resolved-payload lifetimes/ownership | Exact post-Phase-2 DTO/signature inventory and ownership table; callback hits cannot escape and carried evidence is owned. | `snowflake_analyzer.rs:12-62,163-173,880-899`. |
+| ⚠️ Shared GAT analyzer lifetime | The Redis decision is resolved verbatim as `&self` plus argv-borrowed `&'args [String]`; no analyzer borrow is claimed. | `src/packs/mod.rs:62-69`; `snowflake_analyzer.rs:288-296,713-720`. |
+| ⚠️ Internal `snowflake.rs` caller/docs | Behavior 1 rewires `powershell_dynamic_snow_sql_target`, updates docs, accepts the bounded same-domain sibling dependency, and forbids a compatibility free function. | Docs and trait-based caller are at `snowflake.rs:1-14,185-200`; repository-wide `rg 'analyze_snow_sql_args'` has zero matches. |
+| ⚠️ Mid-iteration deadline seam | Private `FnMut` probes script entry/post-scan/per-finding states and assert scan/lookup order plus carried evidence. | `snowflake_analyzer.rs:74-86,682-710,1200-1285`. |
+| ⚠️ Equal-severity oracle | The last source-ordered maximum-severity remaining finding wins; selected rule, exact statement span, header, and remediation must be asserted. | Resolved in `7a99ace`: `snowflake_analyzer.rs:957` asserts the exact fallback `selected.statement_span` alongside the selected rule, header, and remediation. |
+| ⚠️ Non-operational p99 | Three process cases use an immutable 30/300 baseline and a blocking relative-plus-absolute CI gate: `p99 <= baseline * 1.20 + 1 ms` and `p99 <= 50 ms`. | Cases are at `scripts/perf_baseline.py:225-240`; numeric CI enforcement is at `.github/workflows/ci.yml:1200-1257`. |
+| ⚠️ Report invariants | Match reports must be nonempty, contain the primary, be source ordered, and preserve equal-position input order; malformed reports are Unverified. | Validation is at `snowflake_analyzer.rs:223-237`; malformed/equal-position tests are at `1006-1067`. |
+| ⚠️ Incomplete AG2 | AG2 is explicitly a Snowflake projection; closure characterizes untouched `EvaluationResult` fields. | `evaluator.rs:15929-15935` asserts `quick_rejected`, `branch_context`, `session_occurrence`, `graduated_response`, and `bypass_method`. |
+| ⚠️ Missing destructive hook E2E | Behavior 4 requires a real multi-finding serialized denial covering pack/rule/severity, an unambiguous labeled selected-preview segment in the existing message field, summary ordering, and remediation. | Resolved in `9f3e13a` and `20198a8`: `format_denial_message` carries an optional `Matched statement:` segment, the E2E isolates the line and requires the exact selected statement, and all hook goldens lock the existing-field contract. No JSON field was added. |
+| ⚠️ Both seams not independently proved | Workflow Closure requires separate temporary disconnect/red proofs for `AnalyzeArgs` and resolved-payload dispatch, restoration before commit, and a repository-wide obsolete-parser structural gate. | Resolved by the durable C1 closure evidence above: independently defaulting `AnalyzeArgs` changed public attribution to PostgreSQL; independently forcing resolved-payload `Safe` changed it to `None`; the restored connected test passes and the obsolete parser symbol remains absent. |
+| ⚠️ CodeCleanup duplicate-literal risk | The single preview owner/named bound closes Maintainability Recovery and Named Constants; fold effects remain serial and control predicates pure. | `src/packs/mod.rs:71-112`; serial fold/checkpoint/lookup order at `snowflake_analyzer.rs:121-181`. |
 
-## Approval Status
+## Approval Status — Fresh Re-review Complete
 
-- [x] **Critical C1 resolved** — the 64 KiB promise is explicitly a raw-command
-  C3 check before argv recovery, not an `AnalyzeArgs` contract.
-- [x] **Critical C2 resolved** — entry, post-scan, and per-finding deadline
-  precedence is fail-closed and deterministically testable.
-- [x] **Critical I1 resolved at plan level** — binding ownership/visibility
-  rules are complete, and the exact signature is a provisional, blocking
-  post-Phase-2 inventory rather than a guessed foreign contract.
-- [x] **All review warnings resolved** — single preview owner, Redis GAT
-  lifetime gate, internal caller/docs, scripted deadline probe, last-equal tie
-  oracle, numeric CI p99 gate, malformed-report invariants, complete AG2 model,
-  destructive hook E2E, and independent closure proofs are all specified.
-- [x] **Plan approved after revision** — no review critical or warning remains
-  without a plan amendment, test oracle, or blocking dependency gate.
-- [x] **Implementation prerequisites complete** — Phase 2 is compiled on the
-  coordinated base, Redis's exact reviewed signature and receiver lifetime are
-  inventoried above, the ownership-safe Snowflake seam is fixed, and baseline /
-  coordination gates are recorded. The DTO declarations are compile-checked in
-  Behavior 2 before the evaluator is rewired.
+The independent re-review accepts the amended plan. No critical plan defect
+remains. The author-side implementation evidence above now closes C1 and the
+three noncritical gates that were still open at approval time. This records
+implementation completion against the approved plan; it does not replace any
+orchestrator-requested post-implementation review or merge decision.
+
+- [x] **Ready for Implementation / revision accepted** — the binding C1 rework
+      and remaining closure gates were executed under this authorization.
 - [ ] **Needs Minor Revision** — not selected.
 - [ ] **Needs Major Revision** — not selected.
 
-## Implementation Start Checklist
+## Implementation / Re-review Closure Checklist
 
 - [x] Phase 2 Issue #2 implementation is merged on the coordinated base.
 - [x] Redis `AnalyzeArgs` implementation is complete and reviewed at `9e10381`.
@@ -1612,11 +1709,13 @@ of the shared contract.
       Criterion benchmark is run in final Behavior 4 verification.
 - [x] Immutable pre-extraction Snowflake 30/300 p99 artifact is recorded and the
       CI comparator is proven to reject a synthetic over-limit result.
-- [x] Blocking closure test is green on the old path and separately proven red
-      with each analyzer seam disconnected.
+- [x] Blocking closure test is green on the connected path, and each temporary
+      analyzer-seam disconnect was re-run red, restored, and durably documented
+      in the C1 closure evidence above.
 - [x] Exclusive reservations cover all shared files before edits.
 - [x] Peer analyzer-cluster owners have received the lease/order announcement.
-- [x] Plan review is complete and every critical/warning amendment is present.
+- [x] Every requested critical/warning amendment and current-code audit is present.
+- [x] Fresh re-review is complete and has selected the authoritative approval status.
 
 ## References
 
