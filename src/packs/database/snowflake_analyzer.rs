@@ -906,6 +906,7 @@ mod tests {
         let drop_table = sql_match("drop-table", span_of(payload, "DROP TABLE a"));
         let delete_all = sql_match("delete-all", span_of(payload, "DELETE FROM b"));
         let truncate = sql_match("truncate-table", span_of(payload, "TRUNCATE TABLE c"));
+        let expected_fallback_span = truncate.statement_span.clone();
         let scan = report(
             drop_table.clone(),
             vec![drop_table.clone(), delete_all.clone(), truncate.clone()],
@@ -953,6 +954,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(selected.pattern.name, Some("truncate-table"));
+                assert_eq!(selected.statement_span, expected_fallback_span);
                 assert_eq!(first.finding.pattern.name, Some("drop-table"));
                 assert!(
                     summary.starts_with(

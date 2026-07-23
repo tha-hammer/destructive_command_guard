@@ -6464,6 +6464,53 @@ const MAX_DATABASE_INCLUDE_DEPTH: usize = 8;
 const INDIRECT_INPUT_RULE: &str = "stdin-unverified";
 const SED_EXEC_UNVERIFIED_RULE: &str = "sed-exec-unverified";
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SnowflakeArgvRecoveryCounts {
+    command_tokens: usize,
+    dialect_recovery: usize,
+    analyze_args: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum SnowflakeArgvRecoveryStage {
+    CommandTokens,
+    DialectRecovery,
+    AnalyzeArgs,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SNOWFLAKE_ARGV_RECOVERY_COUNTS: std::cell::Cell<SnowflakeArgvRecoveryCounts> =
+        const { std::cell::Cell::new(SnowflakeArgvRecoveryCounts {
+            command_tokens: 0,
+            dialect_recovery: 0,
+            analyze_args: 0,
+        }) };
+}
+
+#[cfg(test)]
+fn record_snowflake_argv_recovery(stage: SnowflakeArgvRecoveryStage) {
+    SNOWFLAKE_ARGV_RECOVERY_COUNTS.with(|counts| {
+        let mut updated = counts.get();
+        match stage {
+            SnowflakeArgvRecoveryStage::CommandTokens => updated.command_tokens += 1,
+            SnowflakeArgvRecoveryStage::DialectRecovery => updated.dialect_recovery += 1,
+            SnowflakeArgvRecoveryStage::AnalyzeArgs => updated.analyze_args += 1,
+        }
+        counts.set(updated);
+    });
+}
+
+fn analyze_snowflake_args(
+    args: &[String],
+) -> crate::packs::database::snowflake_analyzer::SnowSqlCliAnalysis<'_> {
+    #[cfg(test)]
+    record_snowflake_argv_recovery(SnowflakeArgvRecoveryStage::AnalyzeArgs);
+    SnowflakeAnalyzer.analyze_args(args)
+}
+
 fn protected_database_pack_for_executable(executable: &str) -> Option<&'static str> {
     match executable {
         "redis-cli" | "valkey-cli" | "keydb-cli" => Some("database.redis"),
@@ -6620,8 +6667,15 @@ fn collect_indirect_input_flows(
     command: &str,
     segment_ranges: &[(usize, usize)],
     shell_dialect: ShellDialect,
+    recover_snowflake_argv: bool,
 ) -> Vec<IndirectInputFlow> {
-    collect_indirect_input_flows_at_depth(command, segment_ranges, 0, shell_dialect)
+    collect_indirect_input_flows_at_depth(
+        command,
+        segment_ranges,
+        0,
+        shell_dialect,
+        recover_snowflake_argv,
+    )
 }
 
 fn collect_indirect_input_flows_at_depth(
@@ -6629,6 +6683,7 @@ fn collect_indirect_input_flows_at_depth(
     segment_ranges: &[(usize, usize)],
     shell_depth: usize,
     shell_dialect: ShellDialect,
+    recover_snowflake_argv: bool,
 ) -> Vec<IndirectInputFlow> {
     if shell_depth > MAX_EMBEDDED_SHELL_DEPTH {
         return vec![unverified_indirect_wildcard(format!(
@@ -6662,7 +6717,10 @@ fn collect_indirect_input_flows_at_depth(
         .filter(|view| view.has_dynamic)
         .map_or_else(Vec::new, |view| {
             dynamic_substitution_database_packs(&view.command)
-        });
+        })
+        .into_iter()
+        .filter(|pack_id| recover_snowflake_argv || *pack_id != "database.snowflake")
+        .collect::<Vec<_>>();
     let resolved_substitutions = substitution_view;
     let command_after_substitutions = resolved_substitutions
         .as_ref()
@@ -6716,9 +6774,10 @@ fn collect_indirect_input_flows_at_depth(
         false,
         false,
         shell_depth,
+        recover_snowflake_argv,
     );
-    collect_direct_redirect_flows(command, &mut flows);
-    collect_inherited_exec_stdin_flows(command, &mut flows);
+    collect_direct_redirect_flows(command, &mut flows, recover_snowflake_argv);
+    collect_inherited_exec_stdin_flows(command, &mut flows, recover_snowflake_argv);
     flows
 }
 
@@ -7017,7 +7076,11 @@ fn has_database_executable_alias(command: &str, shell_dialect: ShellDialect) -> 
         ) && has_powershell_database_executable_alias(command)
 }
 
-fn collect_direct_redirect_flows(command: &str, flows: &mut Vec<IndirectInputFlow>) {
+fn collect_direct_redirect_flows(
+    command: &str,
+    flows: &mut Vec<IndirectInputFlow>,
+    recover_snowflake_argv: bool,
+) {
     for (position, (start, end)) in command_segment_ranges(command).into_iter().enumerate() {
         let segment = command[start..end].trim();
         let Some(RedirectInput::Source {
@@ -7027,7 +7090,7 @@ fn collect_direct_redirect_flows(command: &str, flows: &mut Vec<IndirectInputFlo
         else {
             continue;
         };
-        let Some(pack_id) = protected_consumer_pack(segment) else {
+        let Some(pack_id) = protected_consumer_pack(segment, recover_snowflake_argv) else {
             continue;
         };
         if position > 0 && matches!(source, IndirectInputSource::File(_)) {
@@ -7040,7 +7103,11 @@ fn collect_direct_redirect_flows(command: &str, flows: &mut Vec<IndirectInputFlo
     }
 }
 
-fn collect_inherited_exec_stdin_flows(command: &str, flows: &mut Vec<IndirectInputFlow>) {
+fn collect_inherited_exec_stdin_flows(
+    command: &str,
+    flows: &mut Vec<IndirectInputFlow>,
+    recover_snowflake_argv: bool,
+) {
     let mut inherited_redirect = false;
     for (start, end) in command_segment_ranges(command) {
         let segment = command[start..end].trim();
@@ -7051,7 +7118,7 @@ fn collect_inherited_exec_stdin_flows(command: &str, flows: &mut Vec<IndirectInp
             continue;
         }
         if inherited_redirect {
-            if let Some(pack_id) = protected_consumer_pack(segment) {
+            if let Some(pack_id) = protected_consumer_pack(segment, recover_snowflake_argv) {
                 push_indirect_flow(
                     flows,
                     indirect_flow_for_consumer(
@@ -7116,11 +7183,15 @@ fn indirect_flow_for_consumer(
     consumer: &str,
 ) -> IndirectInputFlow {
     let snowflake = (pack_id == "database.snowflake")
-        .then(|| command_tokens(consumer))
+        .then(|| {
+            #[cfg(test)]
+            record_snowflake_argv_recovery(SnowflakeArgvRecoveryStage::CommandTokens);
+            command_tokens(consumer)
+        })
         .flatten()
         .filter(|(executable, _)| executable == "snow")
         .map(|(_, args)| {
-            let analysis = SnowflakeAnalyzer.analyze_args(&args);
+            let analysis = analyze_snowflake_args(&args);
             (
                 analysis.templating,
                 analysis.retain_comments,
@@ -7147,6 +7218,7 @@ fn collect_indirect_input_flows_from_node<D: Doc>(
     inside_redirected_statement: bool,
     inside_heredoc_redirect: bool,
     shell_depth: usize,
+    recover_snowflake_argv: bool,
 ) {
     if flows.iter().any(|flow| flow.pack_id == "*") {
         return;
@@ -7172,7 +7244,8 @@ fn collect_indirect_input_flows_from_node<D: Doc>(
                     // The redirected-statement pass below evaluates that source.
                     continue;
                 }
-                let Some(pack_id) = protected_consumer_pack(consumer) else {
+                let Some(pack_id) = protected_consumer_pack(consumer, recover_snowflake_argv)
+                else {
                     continue;
                 };
 
@@ -7215,17 +7288,18 @@ fn collect_indirect_input_flows_from_node<D: Doc>(
                             .to_string(),
                     );
                 }
-                if let Some(pack_id) = protected_consumer_pack(&text) {
+                if let Some(pack_id) = protected_consumer_pack(&text, recover_snowflake_argv) {
                     push_indirect_flow(flows, indirect_flow_for_consumer(pack_id, source, &text));
                 }
             } else if matches!(input_redirect(&text), Some(RedirectInput::HandledByHeredoc)) {
-                collect_heredoc_pipeline_flows(&text, flows);
+                collect_heredoc_pipeline_flows(&text, flows, recover_snowflake_argv);
             }
         }
         "redirected_statement" => {}
         "command" => {
             let text = node.text().to_string();
-            match command_argument_payloads(&text, segment_ranges.len() > 1) {
+            match command_argument_payloads(&text, segment_ranges.len() > 1, recover_snowflake_argv)
+            {
                 Ok(argument_flows) => {
                     for flow in argument_flows {
                         push_indirect_flow(flows, flow);
@@ -7244,6 +7318,7 @@ fn collect_indirect_input_flows_from_node<D: Doc>(
                         &nested_ranges,
                         shell_depth + 1,
                         ShellDialect::Posix,
+                        recover_snowflake_argv,
                     ) {
                         push_indirect_flow(flows, flow);
                     }
@@ -7274,6 +7349,7 @@ fn collect_indirect_input_flows_from_node<D: Doc>(
             descendants_are_redirected,
             descendants_are_heredoc,
             shell_depth,
+            recover_snowflake_argv,
         );
         if flows.iter().any(|flow| flow.pack_id == "*") {
             break;
@@ -7299,7 +7375,11 @@ fn has_database_cli_hint(command: &str) -> bool {
     .any(|executable| lower.contains(executable))
 }
 
-fn collect_heredoc_pipeline_flows(command: &str, flows: &mut Vec<IndirectInputFlow>) {
+fn collect_heredoc_pipeline_flows(
+    command: &str,
+    flows: &mut Vec<IndirectInputFlow>,
+    recover_snowflake_argv: bool,
+) {
     let header = command.split_once('\n').map_or(command, |(line, _)| line);
     let ranges = top_level_segment_ranges(header);
     let Some(heredoc_index) = ranges
@@ -7323,7 +7403,7 @@ fn collect_heredoc_pipeline_flows(command: &str, flows: &mut Vec<IndirectInputFl
         }
 
         let consumer = header[current.0..current.1].trim();
-        if let Some(pack_id) = protected_consumer_pack(consumer) {
+        if let Some(pack_id) = protected_consumer_pack(consumer, recover_snowflake_argv) {
             push_indirect_flow(
                 flows,
                 indirect_flow_for_consumer(pack_id, source.clone(), consumer),
@@ -7366,6 +7446,38 @@ fn push_indirect_flow(flows: &mut Vec<IndirectInputFlow>, flow: IndirectInputFlo
             "command exceeds the limit of {MAX_INDIRECT_INPUT_FLOWS} indirect input flows"
         )));
     }
+}
+
+fn literal_snowflake_executable(command: &str) -> bool {
+    let stripped = strip_wrapper_prefixes(command);
+    stripped
+        .normalized
+        .split_ascii_whitespace()
+        .find(|token| !is_shell_assignment(token) && *token != "&")
+        .map(|token| token.trim_matches(['\'', '"']).trim_start_matches('@'))
+        .and_then(|token| token.rsplit(['/', '\\']).next())
+        .is_some_and(|executable| {
+            executable.eq_ignore_ascii_case("snow") || executable.eq_ignore_ascii_case("snow.exe")
+        })
+}
+
+fn indirect_command_tokens(
+    command: &str,
+    recover_snowflake_argv: bool,
+) -> Option<(String, Vec<String>)> {
+    if !recover_snowflake_argv && literal_snowflake_executable(command) {
+        return None;
+    }
+
+    let tokens = command_tokens(command)?;
+    if tokens.0 == "snow" {
+        #[cfg(test)]
+        record_snowflake_argv_recovery(SnowflakeArgvRecoveryStage::CommandTokens);
+        if !recover_snowflake_argv {
+            return None;
+        }
+    }
+    Some(tokens)
 }
 
 fn command_tokens(command: &str) -> Option<(String, Vec<String>)> {
@@ -7531,8 +7643,8 @@ fn is_shell_assignment(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
-    let (executable, args) = command_tokens(command)?;
+fn pipe_consumer_pack(command: &str, recover_snowflake_argv: bool) -> Option<&'static str> {
+    let (executable, args) = indirect_command_tokens(command, recover_snowflake_argv)?;
     match executable.as_str() {
         "redis-cli" | "valkey-cli" | "keydb-cli"
             if analyze_redis_cli_args(&args).reads_stdin_as_code =>
@@ -7547,26 +7659,32 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
             Some("database.mongodb")
         }
         "sqlite3" if analyze_sqlite_cli_args(&args).reads_stdin_as_code => Some("database.sqlite"),
-        "snow" if SnowflakeAnalyzer.analyze_args(&args).reads_stdin_as_code => {
-            Some("database.snowflake")
-        }
+        "snow" if recover_snowflake_argv => analyze_snowflake_args(&args)
+            .reads_stdin_as_code
+            .then_some("database.snowflake"),
         _ => None,
     }
 }
 
-fn protected_consumer_pack(command: &str) -> Option<&'static str> {
-    protected_consumer_pack_at_depth(command, 0)
+fn protected_consumer_pack(command: &str, recover_snowflake_argv: bool) -> Option<&'static str> {
+    protected_consumer_pack_at_depth(command, 0, recover_snowflake_argv)
 }
 
-fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option<&'static str> {
+fn protected_consumer_pack_at_depth(
+    command: &str,
+    shell_depth: usize,
+    recover_snowflake_argv: bool,
+) -> Option<&'static str> {
     if shell_depth > MAX_EMBEDDED_SHELL_DEPTH {
         return None;
     }
-    if let Some(pack_id) = pipe_consumer_pack(command) {
+    if let Some(pack_id) = pipe_consumer_pack(command, recover_snowflake_argv) {
         return Some(pack_id);
     }
     if let Ok(Some(script)) = shell_command_script(command) {
-        if let Some(pack_id) = protected_consumer_pack_at_depth(&script, shell_depth + 1) {
+        if let Some(pack_id) =
+            protected_consumer_pack_at_depth(&script, shell_depth + 1, recover_snowflake_argv)
+        {
             return Some(pack_id);
         }
     }
@@ -7580,13 +7698,15 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         if node.kind().as_ref() == "command" {
             let text = node.text();
             if text.as_ref() != command {
-                if let Some(pack_id) = pipe_consumer_pack(text.as_ref()) {
+                if let Some(pack_id) = pipe_consumer_pack(text.as_ref(), recover_snowflake_argv) {
                     return Some(pack_id);
                 }
                 if let Ok(Some(script)) = shell_command_script(text.as_ref()) {
-                    if let Some(pack_id) =
-                        protected_consumer_pack_at_depth(&script, shell_depth + 1)
-                    {
+                    if let Some(pack_id) = protected_consumer_pack_at_depth(
+                        &script,
+                        shell_depth + 1,
+                        recover_snowflake_argv,
+                    ) {
                         return Some(pack_id);
                     }
                 }
@@ -7619,7 +7739,9 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
                     .next()
                     .is_some_and(|ch| ch.is_ascii_whitespace() || matches!(ch, ';' | ')' | '}'));
             if before_is_boundary && after_is_boundary {
-                if let Some(pack_id) = pipe_consumer_pack(command[start..].trim()) {
+                if let Some(pack_id) =
+                    pipe_consumer_pack(command[start..].trim(), recover_snowflake_argv)
+                {
                     return Some(pack_id);
                 }
             }
@@ -10098,12 +10220,14 @@ fn first_shell_word(input: &str) -> Option<&str> {
 fn command_argument_payloads(
     command: &str,
     compound_command: bool,
+    recover_snowflake_argv: bool,
 ) -> Result<Vec<IndirectInputFlow>, String> {
     let masked = mask_command_substitutions(command)?;
-    let Some((executable, args)) = command_tokens(&masked.command) else {
+    let Some((executable, args)) = indirect_command_tokens(&masked.command, recover_snowflake_argv)
+    else {
         return Ok(Vec::new());
     };
-    let snowflake_analysis = (executable == "snow").then(|| SnowflakeAnalyzer.analyze_args(&args));
+    let snowflake_analysis = (executable == "snow").then(|| analyze_snowflake_args(&args));
 
     let mut flows = Vec::new();
     for (pack_id, value) in code_argument_slots(&executable, &args) {
@@ -10290,10 +10414,12 @@ fn collect_dialect_snowflake_flows(
         )];
     }
 
+    #[cfg(test)]
+    record_snowflake_argv_recovery(SnowflakeArgvRecoveryStage::DialectRecovery);
     let arg_sets = crate::packs::database::snowflake::snow_cli_args_in_dialect(command, dialect);
     let has_complete_unknown_dialect_parse = dialect == ShellDialect::Unknown
         && arg_sets.iter().any(|args| {
-            let analysis = SnowflakeAnalyzer.analyze_args(args);
+            let analysis = analyze_snowflake_args(args);
             analysis.is_sql_command() && analysis.unverified_reason.is_none()
         });
     let mut flows = Vec::new();
@@ -10315,7 +10441,7 @@ fn collect_dialect_snowflake_flows(
         );
     }
     for args in arg_sets {
-        let analysis = SnowflakeAnalyzer.analyze_args(&args);
+        let analysis = analyze_snowflake_args(&args);
         // Unknown-dialect recovery intentionally tries POSIX, PowerShell, and
         // Cmd. A POSIX single-quoted query is also tokenizable as Cmd, where
         // single quotes are ordinary bytes: the alternate parse sees a
@@ -10544,8 +10670,7 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.sqlite", value))
             .collect(),
-        "snow" => SnowflakeAnalyzer
-            .analyze_args(args)
+        "snow" => analyze_snowflake_args(args)
             .query_values
             .into_iter()
             .map(|value| ("database.snowflake", value))
@@ -10581,8 +10706,7 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
             .into_iter()
             .map(|value| ("database.sqlite", value))
             .collect(),
-        "snow" => SnowflakeAnalyzer
-            .analyze_args(args)
+        "snow" => analyze_snowflake_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.snowflake", value))
@@ -10597,10 +10721,7 @@ fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
         "mysql" | "mariadb" => analyze_mysql_cli_args(args).has_unverified_file_source,
         "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
         "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
-        "snow" => SnowflakeAnalyzer
-            .analyze_args(args)
-            .unverified_reason
-            .is_some(),
+        "snow" => analyze_snowflake_args(args).unverified_reason.is_some(),
         _ => false,
     }
 }
@@ -12504,17 +12625,42 @@ fn evaluate_packs_with_allowlists_at_depth(
         .iter()
         .any(|(pack_id, _)| is_indirect_database_pack(pack_id));
     let indirect_input_flows = if has_indirect_input_pack {
-        let mut flows = collect_indirect_input_flows(
-            original_command,
-            &command_segment_ranges(original_command),
-            shell_dialect,
-        );
-        for flow in collect_dialect_snowflake_flows(
-            original_command,
-            shell_dialect,
-            command_segment_ranges_in_dialect(original_command, shell_dialect).len() > 1,
-        ) {
-            push_indirect_flow(&mut flows, flow);
+        let snowflake_cli_over_budget = candidate_packs.iter().any(|(pack_id, _)| {
+            pack_id.as_str() == "database.snowflake"
+                && crate::packs::database::snowflake::snowflake_cli_exceeds_analysis_budget(
+                    original_command,
+                )
+        });
+        let has_other_indirect_input_pack = candidate_packs.iter().any(|(pack_id, _)| {
+            pack_id.as_str() != "database.snowflake" && is_indirect_database_pack(pack_id)
+        });
+        let mut flows = if snowflake_cli_over_budget {
+            vec![unverified_indirect_pack(
+                "database.snowflake",
+                crate::packs::database::snowflake::OVERSIZED_CLI_REASON,
+            )]
+        } else {
+            Vec::new()
+        };
+
+        if !snowflake_cli_over_budget || has_other_indirect_input_pack {
+            for flow in collect_indirect_input_flows(
+                original_command,
+                &command_segment_ranges(original_command),
+                shell_dialect,
+                !snowflake_cli_over_budget,
+            ) {
+                push_indirect_flow(&mut flows, flow);
+            }
+        }
+        if !snowflake_cli_over_budget {
+            for flow in collect_dialect_snowflake_flows(
+                original_command,
+                shell_dialect,
+                command_segment_ranges_in_dialect(original_command, shell_dialect).len() > 1,
+            ) {
+                push_indirect_flow(&mut flows, flow);
+            }
         }
         flows
     } else {
@@ -15996,31 +16142,74 @@ mod tests {
 
     #[test]
     fn snowflake_cli_input_over_the_inner_budget_fails_closed() {
-        let mut command = String::from("snow sql -q 'SELECT 1' # ");
+        for command_prefix in [
+            "snow sql -q 'SELECT 1' # ",
+            "printf 'SELECT 1' | snow sql # ",
+            "snow sql < /dev/null # ",
+        ] {
+            let mut command = String::from(command_prefix);
+            command
+                .push_str(&"x".repeat(crate::packs::database::snowflake::MAX_SNOWFLAKE_CLI_BYTES));
+            assert!(
+                crate::packs::database::snowflake::snowflake_cli_exceeds_analysis_budget(&command)
+            );
+
+            SNOWFLAKE_ARGV_RECOVERY_COUNTS.with(|counts| {
+                counts.set(SnowflakeArgvRecoveryCounts::default());
+            });
+
+            let result = evaluate_with_pack_ids(&command, &["database.snowflake"]);
+            assert!(
+                result.is_denied(),
+                "raising the outer hook command limit must not make the bounded Snowflake parser fail open: {result:?}"
+            );
+            assert_eq!(
+                result
+                    .pattern_info
+                    .as_ref()
+                    .and_then(|info| info.pattern_name.as_deref()),
+                Some(crate::packs::database::snowflake::UNVERIFIED_RULE),
+            );
+            assert!(
+                result
+                    .pattern_info
+                    .as_ref()
+                    .map(|info| info.reason.as_str())
+                    .is_some_and(|reason| reason
+                        .contains(crate::packs::database::snowflake::OVERSIZED_CLI_REASON)),
+                "the denial must explain the bounded-analysis failure: {:?}",
+                result.pattern_info
+            );
+            assert_eq!(
+                SNOWFLAKE_ARGV_RECOVERY_COUNTS.with(std::cell::Cell::get),
+                SnowflakeArgvRecoveryCounts::default(),
+                "the raw Snowflake byte guard must dominate direct, pipeline, and redirect command-token recovery, dialect argv recovery, and AnalyzeArgs: {command_prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_snowflake_guard_preserves_other_database_flows() {
+        let mut command =
+            String::from("printf 'DROP TABLE users;' | psql app; snow sql -q 'SELECT 1' # ");
         command.push_str(&"x".repeat(crate::packs::database::snowflake::MAX_SNOWFLAKE_CLI_BYTES));
         assert!(crate::packs::database::snowflake::snowflake_cli_exceeds_analysis_budget(&command));
 
-        let result = evaluate_with_pack_ids(&command, &["database.snowflake"]);
-        assert!(
-            result.is_denied(),
-            "raising the outer hook command limit must not make the bounded Snowflake parser fail open: {result:?}"
-        );
+        SNOWFLAKE_ARGV_RECOVERY_COUNTS.with(|counts| {
+            counts.set(SnowflakeArgvRecoveryCounts::default());
+        });
+        let result =
+            evaluate_with_pack_ids(&command, &["database.postgresql", "database.snowflake"]);
+        let info = result
+            .pattern_info
+            .as_ref()
+            .expect("the independent PostgreSQL flow must still deny");
+        assert_eq!(info.pack_id.as_deref(), Some("database.postgresql"));
+        assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
         assert_eq!(
-            result
-                .pattern_info
-                .as_ref()
-                .and_then(|info| info.pattern_name.as_deref()),
-            Some(crate::packs::database::snowflake::UNVERIFIED_RULE),
-        );
-        assert!(
-            result
-                .pattern_info
-                .as_ref()
-                .map(|info| info.reason.as_str())
-                .is_some_and(|reason| reason
-                    .contains(crate::packs::database::snowflake::OVERSIZED_CLI_REASON)),
-            "the denial must explain the bounded-analysis failure: {:?}",
-            result.pattern_info
+            SNOWFLAKE_ARGV_RECOVERY_COUNTS.with(std::cell::Cell::get),
+            SnowflakeArgvRecoveryCounts::default(),
+            "collecting another database flow must not re-enable oversized Snowflake argv recovery"
         );
     }
 
