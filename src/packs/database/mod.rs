@@ -26,6 +26,7 @@ pub(crate) mod psql_analyzer;
 pub mod redis;
 pub(crate) mod redis_analyzer;
 pub mod snowflake;
+pub(crate) mod snowflake_analyzer;
 pub mod sqlite;
 pub(crate) mod sqlite_analyzer;
 pub mod supabase;

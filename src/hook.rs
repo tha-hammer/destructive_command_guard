@@ -968,6 +968,7 @@ pub fn format_denial_message(
     command: &str,
     reason: &str,
     explanation: Option<&str>,
+    matched_text_preview: Option<&str>,
     pack: Option<&str>,
     pattern: Option<&str>,
 ) -> String {
@@ -983,12 +984,16 @@ pub fn format_denial_message(
         },
         |rule| format!("Rule: {rule}\n\n"),
     );
+    let matched_statement = matched_text_preview
+        .map(|preview| format!("Matched statement: {preview}\n\n"))
+        .unwrap_or_default();
 
     format!(
         "BLOCKED by dcg\n\n\
          {explain_hint}\n\n\
          Reason: {reason}\n\n\
          {explanation_block}\n\n\
+         {matched_statement}\
          {rule_line}\
          Command: {command}\n\n\
          If this operation is truly needed, ask the user for explicit \
@@ -1232,6 +1237,7 @@ pub fn write_denial_to(
     explanation: Option<&str>,
     allow_once: Option<&AllowOnceInfo>,
     matched_span: Option<&MatchSpan>,
+    matched_text_preview: Option<&str>,
     severity: Option<crate::packs::Severity>,
     confidence: Option<f64>,
     pattern_suggestions: &[PatternSuggestion],
@@ -1263,7 +1269,14 @@ pub fn write_denial_to(
         warning_audience,
     );
 
-    let message = format_denial_message(command, reason, explanation, pack, pattern);
+    let message = format_denial_message(
+        command,
+        reason,
+        explanation,
+        matched_text_preview,
+        pack,
+        pattern,
+    );
     let rule_id = build_rule_id(pack, pattern);
     let remediation = allow_once.map(|info| {
         let explanation_text = format_explanation_text(explanation, rule_id.as_deref(), pack);
@@ -1430,6 +1443,7 @@ pub fn output_denial_for_protocol(
     explanation: Option<&str>,
     allow_once: Option<&AllowOnceInfo>,
     matched_span: Option<&MatchSpan>,
+    matched_text_preview: Option<&str>,
     severity: Option<crate::packs::Severity>,
     confidence: Option<f64>,
     pattern_suggestions: &[PatternSuggestion],
@@ -1450,6 +1464,7 @@ pub fn output_denial_for_protocol(
         explanation,
         allow_once,
         matched_span,
+        matched_text_preview,
         severity,
         confidence,
         pattern_suggestions,
@@ -1469,6 +1484,7 @@ pub fn output_denial(
     explanation: Option<&str>,
     allow_once: Option<&AllowOnceInfo>,
     matched_span: Option<&MatchSpan>,
+    matched_text_preview: Option<&str>,
     severity: Option<crate::packs::Severity>,
     confidence: Option<f64>,
     pattern_suggestions: &[PatternSuggestion],
@@ -1482,6 +1498,7 @@ pub fn output_denial(
         explanation,
         allow_once,
         matched_span,
+        matched_text_preview,
         severity,
         confidence,
         pattern_suggestions,
@@ -2395,14 +2412,30 @@ mod tests {
             "git reset --hard",
             "destructive",
             Some("This is irreversible."),
+            Some("git reset --hard"),
             Some("core.git"),
             Some("reset-hard"),
         );
 
         assert!(message.contains("Reason: destructive"));
         assert!(message.contains("Explanation: This is irreversible."));
+        assert!(message.contains("Matched statement: git reset --hard"));
         assert!(message.contains("Rule: core.git:reset-hard"));
         assert!(message.contains("Tip: dcg explain"));
+    }
+
+    #[test]
+    fn test_format_denial_message_omits_matched_statement_without_preview() {
+        let message = format_denial_message(
+            "git reset --hard",
+            "destructive",
+            Some("This is irreversible."),
+            None,
+            Some("core.git"),
+            Some("reset-hard"),
+        );
+
+        assert!(!message.contains("Matched statement:"));
     }
 
     #[test]
@@ -2601,6 +2634,7 @@ mod tests {
             "catastrophic filesystem deletion",
             Some("core.filesystem"),
             Some("rm-rf-root"),
+            None,
             None,
             None,
             None,
@@ -2808,6 +2842,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(crate::packs::Severity::Critical),
             None,
             &[],
@@ -2939,6 +2974,7 @@ mod tests {
             "catastrophic filesystem deletion",
             Some("core.filesystem"),
             Some("rm-rf-root"),
+            None,
             None,
             None,
             None,
@@ -3186,6 +3222,7 @@ mod tests {
             Some("Rewrites history and discards uncommitted changes."),
             Some(&allow),
             None,
+            None,
             Some(crate::packs::Severity::Critical),
             Some(0.95),
             &[],
@@ -3279,6 +3316,7 @@ mod tests {
             Some("Rewrites history."),
             Some(&allow),
             None,
+            None,
             Some(crate::packs::Severity::Critical),
             Some(0.95),
             &[],
@@ -3347,6 +3385,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(crate::packs::Severity::Critical),
             None,
             &[],
@@ -3381,6 +3420,7 @@ mod tests {
             "removes untracked files",
             Some("core.git"),
             Some("clean-force"),
+            None,
             None,
             None,
             None,

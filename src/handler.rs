@@ -219,6 +219,7 @@ impl OutputAdapter for HookOutputAdapter {
             info.and_then(|i| i.explanation.as_deref()),
             outcome.allow_once.as_ref(),
             info.and_then(|i| i.matched_span.as_ref()),
+            info.and_then(|i| i.matched_text_preview.as_deref()),
             info.and_then(|i| i.severity),
             outcome.confidence,
             info.map_or(&[], |i| i.suggestions),

@@ -22,14 +22,21 @@ struct EvalContext {
 
 impl EvalContext {
     fn new() -> Self {
+        Self::with_packs(&[
+            "core",
+            "database.postgresql",
+            "containers.docker",
+            "kubernetes",
+        ])
+    }
+
+    fn with_packs(pack_ids: &[&str]) -> Self {
         let mut config = Config::default();
         config.heredoc.enabled = Some(false);
-        config.packs.enabled = vec![
-            "core".to_string(),
-            "database.postgresql".to_string(),
-            "containers.docker".to_string(),
-            "kubernetes".to_string(),
-        ];
+        config.packs.enabled = pack_ids
+            .iter()
+            .map(|pack_id| (*pack_id).to_string())
+            .collect();
 
         Self::from_config(config)
     }
@@ -364,6 +371,44 @@ fn bench_database_cli(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_snowflake_semantic_analysis(c: &mut Criterion) {
+    let ctx = EvalContext::with_packs(&["database.snowflake"]);
+    let commands = [
+        (
+            "safe_multi_statement",
+            "snow sql -q 'SELECT 1; SHOW TABLES'",
+            EvaluationDecision::Allow,
+        ),
+        (
+            "destructive_multi_statement",
+            "snow sql -q 'DROP TABLE prod.users; DELETE FROM prod.audit'",
+            EvaluationDecision::Deny,
+        ),
+        (
+            "fail_closed_templated_sql",
+            "snow sql -q 'SELECT {{ runtime_sql }}'",
+            EvaluationDecision::Deny,
+        ),
+    ];
+
+    let mut group = c.benchmark_group("snowflake_semantic_analysis");
+    group.measurement_time(std::time::Duration::from_secs(5));
+
+    for (name, command, expected_decision) in commands {
+        let result = ctx.evaluate(command);
+        assert_eq!(
+            result.decision, expected_decision,
+            "pre-check failed for {name}: {command}"
+        );
+
+        group.bench_with_input(BenchmarkId::from_parameter(name), command, |b, command| {
+            b.iter(|| ctx.evaluate(black_box(command)));
+        });
+    }
+
+    group.finish();
+}
+
 fn bench_sed_analysis(c: &mut Criterion) {
     let ctx = EvalContext::sed();
     let fixture = prepare_sed_fixture();
@@ -438,6 +483,7 @@ criterion_group!(
     bench_keyword_rejection,
     bench_throughput,
     bench_database_cli,
-    bench_sed_analysis
+    bench_sed_analysis,
+    bench_snowflake_semantic_analysis
 );
 criterion_main!(benches);

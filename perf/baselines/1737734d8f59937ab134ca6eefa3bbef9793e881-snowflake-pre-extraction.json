@@ -1,0 +1,166 @@
+{
+  "binary": {
+    "git_sha": "1737734d8f59937ab134ca6eefa3bbef9793e881",
+    "path": "/work_dev/.cargo-target/release/dcg",
+    "sha256": "fa240601192c0699ea75964a0f6399956e21764589639a15e19b7dafb9b01888",
+    "version_output": "0.6.9\n\n  \u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e\n  \u2502  \ud83d\udee1  Destructive Command Guard               \u2502\n  \u2502     dcg v0.6.9                           \u2502\n  \u2502                                         \u2502\n  \u2502  Built: 2026-07-22                   \u2502\n  \u2502  Rustc: 1.98.0-nightly                      \u2502\n  \u2502  Target: x86_64-unknown-linux-gnu         \u2502\n  \u2502                                         \u2502\n  \u2502  Protecting your code from destructive ops  \u2502\n  \u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f"
+  },
+  "cases": [
+    {
+      "command": "ls -la",
+      "description": "No pack keywords (fast allow)",
+      "env": {},
+      "id": "quick_reject",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 5.572064113333333,
+        "p50_ms": 5.171720499999999,
+        "p95_ms": 7.636817,
+        "p99_ms": 13.908326,
+        "sample_count": 300,
+        "throughput_per_s": 179.46670742842147
+      },
+      "trace": null
+    },
+    {
+      "command": "git status",
+      "description": "Keyword present, safe path",
+      "env": {},
+      "id": "safe_keyword",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 18.598955136666667,
+        "p50_ms": 18.113194,
+        "p95_ms": 21.276138,
+        "p99_ms": 26.580826,
+        "sample_count": 300,
+        "throughput_per_s": 53.76646121526274
+      },
+      "trace": null
+    },
+    {
+      "command": "git reset --hard",
+      "description": "Keyword present, destructive match",
+      "env": {},
+      "id": "destructive_keyword",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 23.46886324666667,
+        "p50_ms": 22.840859000000002,
+        "p95_ms": 27.644499,
+        "p99_ms": 32.822024,
+        "sample_count": 300,
+        "throughput_per_s": 42.609647919015934
+      },
+      "trace": null
+    },
+    {
+      "command": "python -c \"import os; os.system('rm -rf /')\"",
+      "description": "Inline script trigger",
+      "env": {},
+      "id": "heredoc_inline",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 22.60241128,
+        "p50_ms": 21.896981500000003,
+        "p95_ms": 25.920035,
+        "p99_ms": 33.421342,
+        "sample_count": 300,
+        "throughput_per_s": 44.24306714942673
+      },
+      "trace": null
+    },
+    {
+      "command": "git reset --hard",
+      "description": "Bypass hook via DCG_BYPASS",
+      "env": {
+        "DCG_BYPASS": "1"
+      },
+      "id": "bypass",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 2.3050413466666666,
+        "p50_ms": 2.2782985,
+        "p95_ms": 2.673134,
+        "p99_ms": 2.893517,
+        "sample_count": 300,
+        "throughput_per_s": 433.8316973993138
+      },
+      "trace": null
+    },
+    {
+      "command": "snow sql -q 'SELECT 1; SHOW TABLES'",
+      "description": "Snowflake semantic scan, safe multi-statement SQL",
+      "env": {
+        "DCG_PACKS": "database.snowflake"
+      },
+      "id": "snowflake_safe",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 7.764991,
+        "p50_ms": 7.638862,
+        "p95_ms": 8.572397,
+        "p99_ms": 9.379749,
+        "sample_count": 300,
+        "throughput_per_s": 128.7831499096393
+      },
+      "trace": null
+    },
+    {
+      "command": "snow sql -q 'DROP TABLE prod.users; DELETE FROM prod.audit'",
+      "description": "Snowflake semantic scan, destructive multi-statement SQL",
+      "env": {
+        "DCG_PACKS": "database.snowflake"
+      },
+      "id": "snowflake_destructive",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 14.971595626666668,
+        "p50_ms": 14.770011,
+        "p95_ms": 16.873823,
+        "p99_ms": 17.818255,
+        "sample_count": 300,
+        "throughput_per_s": 66.793147833812
+      },
+      "trace": null
+    },
+    {
+      "command": "snow sql -q 'SELECT {{ runtime_sql }}'",
+      "description": "Snowflake semantic scan, fail-closed templated SQL",
+      "env": {
+        "DCG_PACKS": "database.snowflake"
+      },
+      "id": "snowflake_unverified",
+      "metrics": {
+        "max_rss_kb": null,
+        "mean_ms": 16.272479986666667,
+        "p50_ms": 15.676187500000001,
+        "p95_ms": 20.108803,
+        "p99_ms": 23.415315,
+        "sample_count": 300,
+        "throughput_per_s": 61.45344783458817
+      },
+      "trace": null
+    }
+  ],
+  "errors": [],
+  "generated_at": "2026-07-22T14:06:30Z",
+  "host": {
+    "arch": "x86_64",
+    "os": "Linux",
+    "release": "6.12.85+deb13-amd64"
+  },
+  "method": {
+    "mode": "process",
+    "notes": "Process-per-invocation timing. max_rss_kb measured via /usr/bin/time -v.",
+    "rss_method": "/usr/bin/time -v",
+    "runs": 300,
+    "timer": "perf_counter_ns",
+    "warmup": 30
+  },
+  "rustc": {
+    "host": "x86_64-unknown-linux-gnu",
+    "version_output": "rustc 1.98.0-nightly (8954863c8 2026-06-05)\nbinary: rustc\ncommit-hash: 8954863c81df429ebf96ea38a16c76f209995833\ncommit-date: 2026-06-05\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0-nightly\nLLVM version: 22.1.6"
+  },
+  "schema_version": 1
+}

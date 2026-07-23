@@ -51,6 +51,7 @@ Database CLI comparisons canonicalize only the runner-created fixture root:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -262,6 +263,17 @@ def capture_version_output(bin_path: str) -> str:
         return f"error: {exc}"
 
 
+def capture_binary_sha256(bin_path: str) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with open(bin_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except Exception:
+        return None
+
+
 def capture_rustc_version() -> Tuple[str, Optional[str]]:
     try:
         result = subprocess.run(
@@ -357,6 +369,24 @@ def build_cases() -> List[Dict[str, Any]]:
             "description": "Bypass hook via DCG_BYPASS",
             "command": "git reset --hard",
             "env": {"DCG_BYPASS": "1"},
+        },
+        {
+            "id": "snowflake_safe",
+            "description": "Snowflake semantic scan, safe multi-statement SQL",
+            "command": "snow sql -q 'SELECT 1; SHOW TABLES'",
+            "env": {"DCG_PACKS": "database.snowflake"},
+        },
+        {
+            "id": "snowflake_destructive",
+            "description": "Snowflake semantic scan, destructive multi-statement SQL",
+            "command": "snow sql -q 'DROP TABLE prod.users; DELETE FROM prod.audit'",
+            "env": {"DCG_PACKS": "database.snowflake"},
+        },
+        {
+            "id": "snowflake_unverified",
+            "description": "Snowflake semantic scan, fail-closed templated SQL",
+            "command": "snow sql -q 'SELECT {{ runtime_sql }}'",
+            "env": {"DCG_PACKS": "database.snowflake"},
         },
     ]
 
@@ -774,6 +804,7 @@ def main() -> int:
         return 1
 
     version_output = capture_version_output(args.bin)
+    binary_sha256 = capture_binary_sha256(args.bin)
     rustc_output, rustc_host = capture_rustc_version()
     git_sha = capture_git_sha()
 
@@ -837,6 +868,7 @@ def main() -> int:
             "path": args.bin,
             "version_output": version_output,
             "git_sha": git_sha,
+            "sha256": binary_sha256,
         },
         "rustc": {
             "version_output": rustc_output,
