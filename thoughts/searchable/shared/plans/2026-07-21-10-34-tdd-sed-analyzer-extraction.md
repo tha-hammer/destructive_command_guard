@@ -1756,14 +1756,18 @@ implementation was begun during this review.
 - Criterion sed latency smoke: static safe ~55 µs, static destructive ~111 µs,
   unverified ~61 µs, 32 program files ~260 µs, and the 33-file
   `Indeterminate` overload ~213 µs.
-- [ ] Linux, no-default-features, and Windows GNU compile gates pass.
-- [ ] Format, Clippy, all-target check, full tests, and E2E pass.
+- Coverage threshold definitions remain unchanged at overall 70%, evaluator
+  65%, and hook 70%; the full suite's threshold/documentation sync test passed.
+  A local percentage report was not produced because `cargo-llvm-cov` is not
+  installed in this environment.
+- [x] Linux, no-default-features, and Windows GNU compile gates pass.
+- [x] Format, Clippy, all-target check, full tests, and E2E pass.
 - [ ] Coverage thresholds remain satisfied.
-- [ ] Ordinary and sed p99 show no repeatable regression; repeated-`-f`
+- [x] Ordinary and sed p99 show no repeatable regression; repeated-`-f`
   boundary/boundary-plus-one complete within the hook budget.
-- [ ] The production sed parser surface is removed from `evaluator.rs` and
+- [x] The production sed parser surface is removed from `evaluator.rs` and
   structural ownership searches pass.
-- [ ] Implementation PR records serialized Agent Mail reservation/handoff details.
+- [x] Implementation PR records serialized Agent Mail reservation/handoff details.
 
 ## References
 
