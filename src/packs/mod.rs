@@ -1676,7 +1676,14 @@ static PACK_ENTRIES: [PackEntry; 92] = [
     ),
     PackEntry::new(
         "database.mysql",
-        &["mysql", "mysqldump", "DROP", "TRUNCATE", "DELETE"],
+        &[
+            "mysql",
+            "mysqldump",
+            "mariadb",
+            "DROP",
+            "TRUNCATE",
+            "DELETE",
+        ],
         database::mysql::create_pack,
     ),
     PackEntry::new(
@@ -1693,7 +1700,14 @@ static PACK_ENTRIES: [PackEntry; 92] = [
     ),
     PackEntry::new(
         "database.redis",
-        &["redis-cli", "FLUSHALL", "FLUSHDB", "DEBUG"],
+        &[
+            "redis-cli",
+            "valkey-cli",
+            "keydb-cli",
+            "FLUSHALL",
+            "FLUSHDB",
+            "DEBUG",
+        ],
         database::redis::create_pack,
     ),
     PackEntry::new(

@@ -13747,6 +13747,39 @@ mod tests {
     }
 
     #[test]
+    fn drop_in_compatible_cli_aliases_are_denied_like_their_canonical_binary() {
+        // docs/planning/ISSUE_db_pack_alias_coverage_gap.md: the registry
+        // candidate-keyword list gates which pack is even considered for a
+        // command, before the pack's own (already alias-aware) regex
+        // matching runs. Quoted-payload masking blanks the SQL keyword
+        // (e.g. `DROP`) out of the text that gate scans, so only a keyword
+        // outside the quotes — the binary name itself — can still trigger
+        // it. A binary alias missing from that list bypasses the pack
+        // entirely once its destructive payload is quoted, even though the
+        // canonical binary is denied for the identical payload.
+        for command in [
+            "mysql -e 'DROP DATABASE foo'",
+            "mariadb -e 'DROP DATABASE foo'",
+        ] {
+            assert!(
+                evaluate_with_pack_ids(command, &["database.mysql"]).is_denied(),
+                "{command:?} must be denied"
+            );
+        }
+
+        for command in [
+            "redis-cli FLUSHALL",
+            "valkey-cli FLUSHALL",
+            "keydb-cli FLUSHALL",
+        ] {
+            assert!(
+                evaluate_with_pack_ids(command, &["database.redis"]).is_denied(),
+                "{command:?} must be denied"
+            );
+        }
+    }
+
+    #[test]
     fn mongo_and_mongosh_dispatch_through_the_same_cli_analyzer() {
         let code_args = ["--eval", "db.users.drop()"]
             .into_iter()
