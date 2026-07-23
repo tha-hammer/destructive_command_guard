@@ -562,6 +562,93 @@ fn safe_bash_allows_silently_for_claude_and_codex() {
 }
 
 #[test]
+fn sed_safe_command_is_silent_for_claude_and_codex() {
+    with_test_log("sed_safe_command_is_silent_for_claude_and_codex", |log| {
+        for protocol in [Protocol::Claude, Protocol::Codex] {
+            let env = RealServiceEnv::new(&format!("sed-safe-{}", protocol.label()));
+            let run = run_hook(log, &env, protocol, "sed 's/foo/bar/g' input.txt", &[]);
+
+            assert_eq!(run.exit_code, 0, "safe sed command should exit 0");
+            assert_empty(log, "safe sed stdout", &run.stdout);
+            assert_empty(log, "safe sed stderr", &run.stderr);
+        }
+    });
+}
+
+#[test]
+fn sed_unverified_claude_denial_preserves_rich_fields() {
+    with_test_log(
+        "sed_unverified_claude_denial_preserves_rich_fields",
+        |log| {
+            let command = "sed 'e' input.txt";
+            let env = RealServiceEnv::new("sed-unverified-claude");
+            let run = run_hook(log, &env, Protocol::Claude, command, &[]);
+
+            assert_eq!(run.exit_code, 0, "Claude sed denial should exit 0");
+            let json = canonical_stdout_json(&run.stdout);
+            let hook_output = json["hookSpecificOutput"]
+                .as_object()
+                .expect("rich hookSpecificOutput object");
+            assert_eq!(hook_output["hookEventName"], "PreToolUse");
+            assert_eq!(hook_output["permissionDecision"], "deny");
+            assert_eq!(hook_output["ruleId"], "core.filesystem:sed-exec-unverified");
+            assert_eq!(hook_output["packId"], "core.filesystem");
+            assert_eq!(hook_output["severity"], "high");
+            let reason = hook_output["permissionDecisionReason"]
+                .as_str()
+                .expect("permission decision reason");
+            assert!(reason.contains(command));
+            assert!(reason.contains("core.filesystem:sed-exec-unverified"));
+            assert!(
+                reason.contains("GNU sed executes shell input that dcg cannot statically verify")
+            );
+            let remediation = hook_output["remediation"]
+                .as_object()
+                .expect("sed denial remediation");
+            assert!(
+                remediation["explanation"]
+                    .as_str()
+                    .is_some_and(|explanation| explanation.contains("literal sed replacement"))
+            );
+            assert_contains(log, "Claude sed stderr marker", &run.stderr, "BLOCKED");
+            assert_contains(
+                log,
+                "Claude sed stderr rule",
+                &run.stderr,
+                "core.filesystem:sed-exec-unverified",
+            );
+        },
+    );
+}
+
+#[test]
+fn sed_unverified_codex_denial_uses_minimal_envelope() {
+    with_test_log("sed_unverified_codex_denial_uses_minimal_envelope", |log| {
+        let command = "sed 'e' input.txt";
+        let env = RealServiceEnv::new("sed-unverified-codex");
+        let run = run_hook(log, &env, Protocol::Codex, command, &[]);
+
+        assert_eq!(run.exit_code, 0, "Codex sed denial should exit 0");
+        let json = run.stdout_json();
+        let root = json.as_object().expect("Codex root object");
+        assert_eq!(root.len(), 1, "Codex root must stay minimal");
+        let hook_output = root["hookSpecificOutput"]
+            .as_object()
+            .expect("Codex hookSpecificOutput object");
+        assert_eq!(hook_output.len(), 3, "Codex denial must have three fields");
+        assert_eq!(hook_output["hookEventName"], "PreToolUse");
+        assert_eq!(hook_output["permissionDecision"], "deny");
+        let reason = hook_output["permissionDecisionReason"]
+            .as_str()
+            .expect("Codex permission decision reason");
+        assert!(reason.contains(command));
+        assert!(reason.contains("core.filesystem:sed-exec-unverified"));
+        assert!(reason.contains("GNU sed executes shell input that dcg cannot statically verify"));
+        assert_contains(log, "Codex sed stderr marker", &run.stderr, "BLOCKED");
+    });
+}
+
+#[test]
 fn destructive_bash_blocks_with_protocol_specific_output() {
     with_test_log(
         "destructive_bash_blocks_with_protocol_specific_output",

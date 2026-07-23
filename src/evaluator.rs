@@ -57,6 +57,11 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
+use crate::packs::core::filesystem::{
+    CORE_FILESYSTEM_PACK_ID, SED_EXEC_UNVERIFIED_DYNAMIC_REASON_PREFIX,
+    SED_EXEC_UNVERIFIED_EXPLANATION, SED_EXEC_UNVERIFIED_PATTERN_NAME,
+    SED_EXEC_UNVERIFIED_SEVERITY, SED_EXEC_UNVERIFIED_SUGGESTIONS,
+};
 use crate::packs::database::{
     DatabaseMetaDialect, NestedReferenceScanError, database_backslash_meta_fragments,
     file_path_may_read_stdin,
@@ -65,6 +70,10 @@ use crate::packs::database::{
     psql_analyzer::{self, PsqlCliAnalyzer},
     redis_analyzer::RedisCliAnalyzer,
     sqlite_analyzer::{self, SqliteCliAnalyzer},
+};
+use crate::packs::system::sed_analyzer::{
+    SED_COMPOUND_PROGRAM_FILE_DETAIL, SED_NESTED_REASON_PREFIX, SED_PROGRAM_FILE_ERROR_PREFIX,
+    SedCliAnalyzer, SedShellSource,
 };
 use crate::packs::{
     AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
@@ -6286,7 +6295,12 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
     // scripts, but ordinary regex matching still sees them as quoted data.
     // Extract the executable payload now so the quick-reject paths below do
     // not discard it before semantic evaluation.
-    let sed_shell_sources = collect_sed_shell_sources(command, project_path);
+    let sed_shell_sources = match collect_sed_shell_sources(command, project_path, deadline) {
+        SedCollectionOutcome::Complete(sources) => sources,
+        SedCollectionOutcome::Indeterminate => {
+            return EvaluationResult::indeterminate_due_to_budget();
+        }
+    };
     let force_core_git = dialect_may_hide_core_git(command, shell_dialect, ordered_packs);
     let force_core_filesystem = ordered_packs
         .iter()
@@ -6523,7 +6537,7 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
         Some(&nested_context),
         inherited_automated_stdin,
     );
-    if result.allowlist_override.is_none() {
+    if should_apply_semantic_allowlist_fallback(&result) {
         if let Some((matched, layer, reason)) = heredoc_allowlist_hit {
             return EvaluationResult::allowed_by_allowlist(matched, layer, reason);
         }
@@ -6537,7 +6551,16 @@ const MAX_INDIRECT_INPUT_FLOWS: usize = 32;
 const MAX_EMBEDDED_SHELL_DEPTH: usize = 8;
 const MAX_DATABASE_INCLUDE_DEPTH: usize = 8;
 const INDIRECT_INPUT_RULE: &str = "stdin-unverified";
-const SED_EXEC_UNVERIFIED_RULE: &str = "sed-exec-unverified";
+const SED_PREFILTER_WIDTH: usize = 3;
+const MAX_SED_COLLECTION_SEGMENTS: usize = 32;
+const MAX_SED_PROGRAM_FILE_OPERANDS: usize = MAX_INDIRECT_INPUT_FLOWS;
+const MAX_SED_CUMULATIVE_PROGRAM_BYTES: u64 = MAX_INDIRECT_INPUT_BYTES;
+const MAX_SED_COLLECTION_WORK_BYTES: usize =
+    (2 * crate::config::DEFAULT_MAX_COMMAND_BYTES) + MAX_INDIRECT_INPUT_BYTES as usize;
+
+fn should_apply_semantic_allowlist_fallback(result: &EvaluationResult) -> bool {
+    result.decision == EvaluationDecision::Allow && result.allowlist_override.is_none()
+}
 
 fn protected_database_pack_for_executable(executable: &str) -> Option<&'static str> {
     match executable {
@@ -8040,101 +8063,109 @@ fn decode_backslash_escapes(value: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SedShellSource {
-    Static(String),
-    Unverified(String),
+enum SedCollectionOutcome {
+    Complete(Vec<SedShellSource>),
+    Indeterminate,
 }
 
-fn collect_sed_shell_sources(command: &str, project_path: Option<&Path>) -> Vec<SedShellSource> {
+fn collect_sed_shell_sources(
+    command: &str,
+    project_path: Option<&Path>,
+    deadline: Option<&Deadline>,
+) -> SedCollectionOutcome {
     if !command
         .as_bytes()
-        .windows(3)
+        .windows(SED_PREFILTER_WIDTH)
         .any(|window| window.eq_ignore_ascii_case(b"sed"))
     {
-        return Vec::new();
+        return SedCollectionOutcome::Complete(Vec::new());
+    }
+    if deadline_exceeded(deadline) || command.len() > MAX_SED_COLLECTION_WORK_BYTES {
+        return SedCollectionOutcome::Indeterminate;
     }
 
     let mut sources = Vec::new();
     let segment_ranges = command_segment_ranges(command);
+    if deadline_exceeded(deadline) || segment_ranges.len() > MAX_SED_COLLECTION_SEGMENTS {
+        return SedCollectionOutcome::Indeterminate;
+    }
     let compound_command = segment_ranges.len() > 1;
+    let mut program_file_operands = 0usize;
+    let mut cumulative_program_bytes = 0u64;
+    let mut work_bytes = 0usize;
     for (start, end) in segment_ranges {
+        if deadline_exceeded(deadline) {
+            return SedCollectionOutcome::Indeterminate;
+        }
+        work_bytes = work_bytes.saturating_add(end.saturating_sub(start));
+        if deadline_exceeded(deadline) || work_bytes > MAX_SED_COLLECTION_WORK_BYTES {
+            return SedCollectionOutcome::Indeterminate;
+        }
         let Some((executable, args)) = command_tokens(&command[start..end]) else {
             continue;
         };
-        if executable != "sed" || sed_sandbox_option_is_active(&args) {
+        if deadline_exceeded(deadline) {
+            return SedCollectionOutcome::Indeterminate;
+        }
+        if executable != "sed" {
             continue;
         }
-        for script in sed_expression_scripts(&args) {
-            sources.extend(sed_script_shell_sources(&script));
+        let argv_bytes = args
+            .iter()
+            .fold(0usize, |total, arg| total.saturating_add(arg.len()));
+        work_bytes = work_bytes.saturating_add(argv_bytes);
+        if deadline_exceeded(deadline) || work_bytes > MAX_SED_COLLECTION_WORK_BYTES {
+            return SedCollectionOutcome::Indeterminate;
         }
-        for path in sed_program_files(&args) {
+        let analysis = SedCliAnalyzer.analyze_args(&args);
+        if deadline_exceeded(deadline) {
+            return SedCollectionOutcome::Indeterminate;
+        }
+        sources.extend(analysis.inline_sources);
+        for program_file in analysis.program_files {
+            if deadline_exceeded(deadline) || program_file_operands >= MAX_SED_PROGRAM_FILE_OPERANDS
+            {
+                return SedCollectionOutcome::Indeterminate;
+            }
+            program_file_operands = program_file_operands.saturating_add(1);
             if compound_command {
                 sources.push(SedShellSource::Unverified(
-                    "sed program file is consumed in a compound command and could be modified after inspection"
-                        .to_string(),
+                    SED_COMPOUND_PROGRAM_FILE_DETAIL.to_string(),
                 ));
                 continue;
             }
-            match read_indirect_input_file(&path, project_path) {
-                Ok(script) => sources.extend(sed_script_shell_sources(&script)),
+            if deadline_exceeded(deadline) {
+                return SedCollectionOutcome::Indeterminate;
+            }
+            let read_result = read_indirect_input_file(Path::new(program_file), project_path);
+            if deadline_exceeded(deadline) {
+                return SedCollectionOutcome::Indeterminate;
+            }
+            match read_result {
+                Ok(program) => {
+                    let program_bytes = program.len() as u64;
+                    cumulative_program_bytes =
+                        cumulative_program_bytes.saturating_add(program_bytes);
+                    work_bytes = work_bytes.saturating_add(program.len());
+                    if cumulative_program_bytes > MAX_SED_CUMULATIVE_PROGRAM_BYTES
+                        || work_bytes > MAX_SED_COLLECTION_WORK_BYTES
+                        || deadline_exceeded(deadline)
+                    {
+                        return SedCollectionOutcome::Indeterminate;
+                    }
+                    let program_sources = SedCliAnalyzer.analyze_program(&program);
+                    if deadline_exceeded(deadline) {
+                        return SedCollectionOutcome::Indeterminate;
+                    }
+                    sources.extend(program_sources);
+                }
                 Err(detail) => sources.push(SedShellSource::Unverified(format!(
-                    "sed program file cannot be safely inspected: {detail}"
+                    "{SED_PROGRAM_FILE_ERROR_PREFIX}{detail}"
                 ))),
             }
         }
     }
-    sources
-}
-
-fn sed_sandbox_option_is_active(args: &[String]) -> bool {
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            return false;
-        }
-        if arg == "--sandbox" {
-            return true;
-        }
-        if matches!(
-            arg.as_str(),
-            "-e" | "--expression" | "-f" | "--file" | "-l" | "--line-length"
-        ) {
-            index = index.saturating_add(2);
-            continue;
-        }
-        if arg.starts_with("--expression=")
-            || arg.starts_with("--file=")
-            || arg.starts_with("--line-length=")
-            || arg
-                .strip_prefix("-e")
-                .is_some_and(|value| !value.is_empty())
-            || arg
-                .strip_prefix("-f")
-                .is_some_and(|value| !value.is_empty())
-            || arg
-                .strip_prefix("-l")
-                .is_some_and(|value| !value.is_empty())
-        {
-            index += 1;
-            continue;
-        }
-        if let Some(flags) = arg
-            .strip_prefix('-')
-            .filter(|flags| !flags.starts_with('-'))
-        {
-            if flags.contains('e') || flags.contains('f') || flags.contains('l') {
-                let consumes_next = flags
-                    .char_indices()
-                    .find(|(_, flag)| matches!(flag, 'e' | 'f' | 'l'))
-                    .is_some_and(|(position, _)| position + 1 == flags.len());
-                index = index.saturating_add(if consumes_next { 2 } else { 1 });
-                continue;
-            }
-        }
-        index += 1;
-    }
-    false
+    SedCollectionOutcome::Complete(sources)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8155,7 +8186,7 @@ fn evaluate_sed_shell_sources(
 ) -> Option<EvaluationResult> {
     let filesystem_enabled = ordered_packs
         .iter()
-        .any(|pack_id| pack_id == "core.filesystem");
+        .any(|pack_id| pack_id == CORE_FILESYSTEM_PACK_ID);
 
     for source in sources {
         if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH) {
@@ -8179,15 +8210,12 @@ fn evaluate_sed_shell_sources(
                     nested_command_depth + 1,
                     inherited_automated_stdin,
                 );
-                if result.skipped_due_to_budget {
+                if nested_evaluation_incomplete(&result) {
                     return Some(result);
                 }
                 if result.is_denied() {
                     if let Some(info) = result.pattern_info.as_mut() {
-                        info.reason = format!(
-                            "GNU sed executes an embedded shell command: {}",
-                            info.reason
-                        );
+                        info.reason = format!("{SED_NESTED_REASON_PREFIX}{}", info.reason);
                         // The nested evaluator's byte offsets are relative to
                         // the extracted command, not the outer sed invocation.
                         info.matched_span = None;
@@ -8196,29 +8224,24 @@ fn evaluate_sed_shell_sources(
                 }
             }
             SedShellSource::Unverified(detail) if filesystem_enabled => {
-                let reason = format!(
-                    "GNU sed executes shell input that dcg cannot statically verify: {detail}."
-                );
+                let reason = format!("{SED_EXEC_UNVERIFIED_DYNAMIC_REASON_PREFIX}{detail}.");
                 if let Some(hit) = allowlists.match_rule_at_path(
-                    "core.filesystem",
-                    SED_EXEC_UNVERIFIED_RULE,
+                    CORE_FILESYSTEM_PACK_ID,
+                    SED_EXEC_UNVERIFIED_PATTERN_NAME,
                     project_path,
                 ) {
                     if first_allowlist_hit.is_none() {
                         *first_allowlist_hit = Some((
                             PatternMatch {
-                                pack_id: Some("core.filesystem".to_string()),
-                                pattern_name: Some(SED_EXEC_UNVERIFIED_RULE.to_string()),
-                                severity: Some(crate::packs::Severity::High),
+                                pack_id: Some(CORE_FILESYSTEM_PACK_ID.to_string()),
+                                pattern_name: Some(SED_EXEC_UNVERIFIED_PATTERN_NAME.to_string()),
+                                severity: Some(SED_EXEC_UNVERIFIED_SEVERITY),
                                 reason,
                                 source: MatchSource::Pack,
                                 matched_span: None,
                                 matched_text_preview: None,
-                                explanation: Some(
-                                    "Use a literal sed replacement or inspect the fully rendered shell command before allowing execution. Backreferences, '&', and an empty `e` command depend on runtime input."
-                                        .to_string(),
-                                ),
-                                suggestions: &[],
+                                explanation: Some(SED_EXEC_UNVERIFIED_EXPLANATION.to_string()),
+                                suggestions: SED_EXEC_UNVERIFIED_SUGGESTIONS,
                             },
                             hit.layer,
                             hit.entry.reason.clone(),
@@ -8227,454 +8250,18 @@ fn evaluate_sed_shell_sources(
                     continue;
                 }
                 return Some(EvaluationResult::denied_by_pack_pattern(
-                    "core.filesystem",
-                    SED_EXEC_UNVERIFIED_RULE,
+                    CORE_FILESYSTEM_PACK_ID,
+                    SED_EXEC_UNVERIFIED_PATTERN_NAME,
                     &reason,
-                    Some(
-                        "Use a literal sed replacement or inspect the fully rendered shell command before allowing execution. Backreferences, '&', and an empty `e` command depend on runtime input.",
-                    ),
-                    crate::packs::Severity::High,
-                    &[],
+                    Some(SED_EXEC_UNVERIFIED_EXPLANATION),
+                    SED_EXEC_UNVERIFIED_SEVERITY,
+                    SED_EXEC_UNVERIFIED_SUGGESTIONS,
                 ));
             }
             SedShellSource::Unverified(_) => {}
         }
     }
     None
-}
-
-fn sed_expression_scripts(args: &[String]) -> Vec<String> {
-    let mut scripts = Vec::new();
-    let mut explicit_expression = false;
-    let mut index = 0usize;
-    let mut options_ended = false;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if !options_ended && matches!(arg.as_str(), "-e" | "--expression") {
-            explicit_expression = true;
-            if let Some(script) = args.get(index + 1) {
-                scripts.push(script.clone());
-            }
-            index = index.saturating_add(2);
-            continue;
-        }
-        if !options_ended {
-            if let Some(script) = arg.strip_prefix("--expression=") {
-                explicit_expression = true;
-                scripts.push(script.to_string());
-                index += 1;
-                continue;
-            }
-            if let Some(script) = arg.strip_prefix("-e").filter(|script| !script.is_empty()) {
-                explicit_expression = true;
-                scripts.push(script.to_string());
-                index += 1;
-                continue;
-            }
-            if matches!(arg.as_str(), "-l" | "--line-length") {
-                index = index.saturating_add(2);
-                continue;
-            }
-            if arg.starts_with("--line-length=")
-                || arg
-                    .strip_prefix("-l")
-                    .is_some_and(|value| !value.is_empty())
-            {
-                index += 1;
-                continue;
-            }
-            if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('e') {
-                explicit_expression = true;
-                let e_index = arg[1..].find('e').unwrap_or(0) + 2;
-                if let Some(script) = arg.get(e_index..).filter(|script| !script.is_empty()) {
-                    scripts.push(script.to_string());
-                    index += 1;
-                } else {
-                    if let Some(script) = args.get(index + 1) {
-                        scripts.push(script.clone());
-                    }
-                    index = index.saturating_add(2);
-                }
-                continue;
-            }
-            if matches!(arg.as_str(), "-f" | "--file") {
-                explicit_expression = true;
-                index = index.saturating_add(2);
-                continue;
-            }
-            if arg.starts_with("--file=") {
-                explicit_expression = true;
-                index += 1;
-                continue;
-            }
-            if let Some(flags) = arg
-                .strip_prefix('-')
-                .filter(|flags| !flags.starts_with('-'))
-            {
-                if let Some(file_index) = flags.find('f') {
-                    explicit_expression = true;
-                    index = if file_index + 1 < flags.len() {
-                        index + 1
-                    } else {
-                        index.saturating_add(2)
-                    };
-                    continue;
-                }
-            }
-            if arg.starts_with('-') {
-                index += 1;
-                continue;
-            }
-        }
-
-        if !explicit_expression {
-            scripts.push(arg.clone());
-        }
-        break;
-    }
-    scripts
-}
-
-fn sed_program_files(args: &[String]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            break;
-        }
-        if matches!(arg.as_str(), "-e" | "--expression" | "-l" | "--line-length") {
-            index = index.saturating_add(2);
-            continue;
-        }
-        if arg.starts_with("--expression=")
-            || arg.starts_with("--line-length=")
-            || arg
-                .strip_prefix("-e")
-                .is_some_and(|value| !value.is_empty())
-            || arg
-                .strip_prefix("-l")
-                .is_some_and(|value| !value.is_empty())
-        {
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-f" | "--file") {
-            if let Some(path) = args.get(index + 1) {
-                files.push(PathBuf::from(path));
-            }
-            index = index.saturating_add(2);
-            continue;
-        }
-        if let Some(path) = arg.strip_prefix("--file=") {
-            if !path.is_empty() {
-                files.push(PathBuf::from(path));
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(flags) = arg
-            .strip_prefix('-')
-            .filter(|flags| !flags.starts_with('-'))
-        {
-            if let Some((option_index, option)) = flags
-                .char_indices()
-                .find(|(_, flag)| matches!(flag, 'e' | 'f' | 'l'))
-            {
-                let attached = &flags[option_index + 1..];
-                if option == 'f' {
-                    if attached.is_empty() {
-                        if let Some(path) = args.get(index + 1) {
-                            files.push(PathBuf::from(path));
-                        }
-                    } else {
-                        files.push(PathBuf::from(attached));
-                    }
-                }
-                index = index.saturating_add(if attached.is_empty() { 2 } else { 1 });
-                continue;
-            }
-        }
-        index += 1;
-    }
-    files
-}
-
-fn sed_script_shell_sources(script: &str) -> Vec<SedShellSource> {
-    let bytes = script.as_bytes();
-    let mut sources = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b';')
-        {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() {
-            break;
-        }
-
-        let mut command_start = skip_sed_addresses(bytes, cursor);
-        while bytes.get(command_start) == Some(&b'{') {
-            command_start += 1;
-            command_start = skip_sed_addresses(bytes, command_start);
-        }
-        let Some(&command) = bytes.get(command_start) else {
-            break;
-        };
-        if command == b'}' {
-            cursor = command_start + 1;
-            continue;
-        }
-        if command == b'e' {
-            let line_end = sed_line_end(bytes, command_start + 1);
-            let shell = script[command_start + 1..line_end].trim();
-            if shell.is_empty() {
-                sources.push(SedShellSource::Unverified(
-                    "sed's e command executes the dynamic pattern space".to_string(),
-                ));
-            } else if !sed_shell_command_is_static(shell) {
-                sources.push(SedShellSource::Unverified(
-                    "sed's e command contains runtime shell expansion".to_string(),
-                ));
-            } else {
-                sources.push(SedShellSource::Static(shell.to_string()));
-            }
-            cursor = line_end.saturating_add(1);
-            continue;
-        }
-
-        if command == b's' {
-            match parse_sed_substitution_shell_source(script, command_start) {
-                Some((source, next)) => {
-                    if let Some(source) = source {
-                        sources.push(source);
-                    }
-                    cursor = next;
-                    continue;
-                }
-                None => {
-                    cursor = next_sed_statement(bytes, command_start + 1);
-                    continue;
-                }
-            }
-        }
-        if matches!(
-            command,
-            b'#' | b'a' | b'c' | b'i' | b'r' | b'R' | b'w' | b'W'
-        ) {
-            cursor = sed_line_end(bytes, command_start + 1).saturating_add(1);
-            continue;
-        }
-        cursor = next_sed_statement(bytes, command_start + 1);
-    }
-    sources
-}
-
-fn skip_sed_addresses(bytes: &[u8], mut index: usize) -> usize {
-    for _ in 0..2 {
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        let start = index;
-        if bytes.get(index) == Some(&b'/') {
-            if let Some(end) = find_unescaped_byte(bytes, index + 1, b'/') {
-                index = end + 1;
-            }
-        } else if bytes.get(index) == Some(&b'\\') {
-            if let Some(&delimiter) = bytes.get(index + 1) {
-                if let Some(end) = find_unescaped_byte(bytes, index + 2, delimiter) {
-                    index = end + 1;
-                }
-            }
-        } else {
-            if matches!(bytes.get(index), Some(b'+') | Some(b'-')) {
-                index += 1;
-            }
-            while bytes
-                .get(index)
-                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'$' || *byte == b'~')
-            {
-                index += 1;
-            }
-        }
-        if index == start {
-            break;
-        }
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if bytes.get(index) == Some(&b',') {
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    if bytes.get(index) == Some(&b'!') {
-        index += 1;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-    }
-    index
-}
-
-fn parse_sed_substitution_shell_source(
-    script: &str,
-    command_start: usize,
-) -> Option<(Option<SedShellSource>, usize)> {
-    let bytes = script.as_bytes();
-    let delimiter = *bytes.get(command_start + 1)?;
-    if matches!(delimiter, b'\\' | b'\n' | b'\r') {
-        return None;
-    }
-    let pattern_end = find_unescaped_byte(bytes, command_start + 2, delimiter)?;
-    let replacement_end = find_unescaped_byte(bytes, pattern_end + 1, delimiter)?;
-    let line_end = sed_line_end(bytes, replacement_end + 1);
-    let (executes, writes_file) =
-        parse_sed_substitution_flags(&script[replacement_end + 1..line_end]);
-    let statement_end = if writes_file {
-        line_end.saturating_add(1)
-    } else {
-        next_sed_statement(bytes, replacement_end + 1)
-    };
-    if !executes {
-        return Some((None, statement_end));
-    }
-
-    let replacement = &script[pattern_end + 1..replacement_end];
-    let source = decode_static_sed_replacement(replacement, delimiter).map_or_else(
-        || {
-            SedShellSource::Unverified(
-                "sed's s///e replacement depends on matched input".to_string(),
-            )
-        },
-        |shell| {
-            if sed_shell_command_is_static(&shell) {
-                SedShellSource::Static(shell)
-            } else {
-                SedShellSource::Unverified(
-                    "sed's s///e replacement contains runtime shell expansion".to_string(),
-                )
-            }
-        },
-    );
-    Some((Some(source), statement_end))
-}
-
-fn sed_shell_command_is_static(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut index = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if !in_single => {
-                if index + 1 >= bytes.len() {
-                    return false;
-                }
-                index += 2;
-                continue;
-            }
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'$' | b'`' if !in_single => return false,
-            _ => {}
-        }
-        index += 1;
-    }
-    !in_single && !in_double
-}
-
-fn decode_static_sed_replacement(replacement: &str, delimiter: u8) -> Option<String> {
-    let bytes = replacement.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'&' => return None,
-            b'\\' => {
-                let escaped = *bytes.get(index + 1)?;
-                if escaped.is_ascii_digit() || matches!(escaped, b'L' | b'l' | b'U' | b'u' | b'E') {
-                    return None;
-                }
-                match escaped {
-                    b'&' => output.push(b'&'),
-                    b'\\' => output.push(b'\\'),
-                    b'n' => output.push(b'\n'),
-                    escaped if escaped == delimiter => output.push(delimiter),
-                    _ => return None,
-                }
-                index += 2;
-            }
-            byte => {
-                output.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(output).ok()
-}
-
-fn parse_sed_substitution_flags(flags_and_tail: &str) -> (bool, bool) {
-    let mut executes = false;
-    let mut chars = flags_and_tail.trim_start().chars().peekable();
-    while let Some(flag) = chars.next() {
-        match flag {
-            'e' => executes = true,
-            'g' | 'p' | 'i' | 'I' | 'm' | 'M' => {}
-            '0'..='9' => {
-                while chars.peek().is_some_and(char::is_ascii_digit) {
-                    chars.next();
-                }
-            }
-            'w' | 'W' => return (executes, true),
-            ';' | '\n' | '\r' => break,
-            flag if flag.is_ascii_whitespace() => break,
-            _ => break,
-        }
-    }
-    (executes, false)
-}
-
-fn find_unescaped_byte(bytes: &[u8], mut index: usize, target: u8) -> Option<usize> {
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            index = index.saturating_add(2);
-        } else if bytes[index] == target {
-            return Some(index);
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-fn next_sed_statement(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            index = index.saturating_add(2);
-        } else if matches!(bytes[index], b';' | b'\n' | b'\r') {
-            return index + 1;
-        } else {
-            index += 1;
-        }
-    }
-    bytes.len()
-}
-
-fn sed_line_end(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
-        index += 1;
-    }
-    index
 }
 
 fn input_redirect(command: &str) -> Option<RedirectInput> {
@@ -14049,28 +13636,77 @@ mod tests {
         )
     }
 
+    fn evaluate_inner_with_sed_state(
+        command: &str,
+        nested_command_depth: usize,
+        inherited_automated_stdin: bool,
+    ) -> EvaluationResult {
+        let enabled_packs = std::collections::HashSet::from(["core.filesystem".to_string()]);
+        let ordered_packs = crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+        let keyword_index = crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+        let enabled_keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+        let compiled = default_compiled_overrides();
+        let allowlists = default_allowlists();
+        let mut config = default_config();
+        config.heredoc.timeout_ms = Some(5_000);
+        let heredoc_settings = config.heredoc_settings();
+
+        evaluate_command_with_pack_order_deadline_at_path_inner(
+            command,
+            enabled_keywords.as_slice(),
+            ordered_packs.as_slice(),
+            keyword_index.as_ref(),
+            &compiled,
+            &allowlists,
+            &heredoc_settings,
+            None,
+            None,
+            None,
+            ShellDialect::Posix,
+            nested_command_depth,
+            inherited_automated_stdin,
+        )
+    }
+
+    fn complete_sed_sources(command: &str, project_path: Option<&Path>) -> Vec<SedShellSource> {
+        match collect_sed_shell_sources(command, project_path, None) {
+            SedCollectionOutcome::Complete(sources) => sources,
+            SedCollectionOutcome::Indeterminate => {
+                panic!("unbounded test collection must complete: {command}")
+            }
+        }
+    }
+
     fn project_allowlists_for_rule(rule: &str, reason: &str) -> LayeredAllowlist {
-        let rule = RuleId::parse(rule).expect("rule id must parse");
+        project_allowlists_for_rules(&[(rule, reason)])
+    }
+
+    fn project_allowlists_for_rules(rules: &[(&str, &str)]) -> LayeredAllowlist {
         LayeredAllowlist {
             layers: vec![LoadedAllowlistLayer {
                 layer: AllowlistLayer::Project,
                 path: PathBuf::from("project-allowlist.toml"),
                 file: AllowlistFile {
-                    entries: vec![AllowEntry {
-                        selector: AllowSelector::Rule(rule),
-                        reason: reason.to_string(),
-                        added_by: None,
-                        added_at: None,
-                        expires_at: None,
-                        ttl: None,
-                        session: None,
-                        session_id: None,
-                        context: None,
-                        conditions: HashMap::new(),
-                        environments: Vec::new(),
-                        paths: None,
-                        risk_acknowledged: false,
-                    }],
+                    entries: rules
+                        .iter()
+                        .map(|(rule, reason)| AllowEntry {
+                            selector: AllowSelector::Rule(
+                                RuleId::parse(rule).expect("rule id must parse"),
+                            ),
+                            reason: (*reason).to_string(),
+                            added_by: None,
+                            added_at: None,
+                            expires_at: None,
+                            ttl: None,
+                            session: None,
+                            session_id: None,
+                            context: None,
+                            conditions: HashMap::new(),
+                            environments: Vec::new(),
+                            paths: None,
+                            risk_acknowledged: false,
+                        })
+                        .collect(),
                     errors: Vec::new(),
                 },
             }],
@@ -15644,7 +15280,10 @@ mod tests {
                 .pattern_info
                 .expect("stable sed rule must be reported");
             assert_eq!(info.pack_id.as_deref(), Some("core.filesystem"));
-            assert_eq!(info.pattern_name.as_deref(), Some(SED_EXEC_UNVERIFIED_RULE));
+            assert_eq!(
+                info.pattern_name.as_deref(),
+                Some(SED_EXEC_UNVERIFIED_PATTERN_NAME)
+            );
             assert_eq!(info.severity, Some(crate::packs::Severity::High));
         }
     }
@@ -15657,14 +15296,14 @@ mod tests {
             "sed 'r input; e rm -rf /' file.txt",
         ] {
             assert!(
-                collect_sed_shell_sources(command, None).is_empty(),
+                complete_sed_sources(command, None).is_empty(),
                 "line-consuming sed syntax must not manufacture an e command: {command}"
             );
         }
     }
 
     #[test]
-    fn sed_program_files_are_inspected_for_shell_execution() {
+    fn sed_file_operands_are_inspected_for_shell_execution() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dangerous = temp.path().join("dangerous.sed");
         let dynamic = temp.path().join("dynamic.sed");
@@ -15693,7 +15332,7 @@ mod tests {
                 .pattern_info
                 .as_ref()
                 .and_then(|info| info.pattern_name.as_deref()),
-            Some(SED_EXEC_UNVERIFIED_RULE)
+            Some(SED_EXEC_UNVERIFIED_PATTERN_NAME)
         );
 
         assert!(
@@ -15716,6 +15355,729 @@ mod tests {
             )
             .is_denied(),
             "a sed program file modified by an earlier segment must fail closed"
+        );
+    }
+
+    #[test]
+    fn sed_analyzer_preserves_source_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let program = temp.path().join("ordered.sed");
+        std::fs::write(&program, "e echo from-file\n").expect("write sed program");
+        let command = format!(
+            "sed -e 'e echo first' -f {} -e 'e echo second' input.txt",
+            program.display()
+        );
+
+        assert_eq!(
+            complete_sed_sources(&command, Some(temp.path())),
+            vec![
+                SedShellSource::Static("echo first".to_string()),
+                SedShellSource::Static("echo second".to_string()),
+                SedShellSource::Static("echo from-file".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sed_analyzer_resolves_relative_program_file_from_project_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("relative.sed"), "e echo relative\n")
+            .expect("write relative sed program");
+
+        assert_eq!(
+            complete_sed_sources("sed -f relative.sed input.txt", Some(temp.path())),
+            vec![SedShellSource::Static("echo relative".to_string())]
+        );
+
+        let reader_error = read_indirect_input_file(Path::new("missing.sed"), Some(temp.path()))
+            .expect_err("missing file must fail");
+        assert_eq!(
+            complete_sed_sources("sed -f missing.sed input.txt", Some(temp.path())),
+            vec![SedShellSource::Unverified(format!(
+                "sed program file cannot be safely inspected: {reader_error}"
+            ))]
+        );
+    }
+
+    #[test]
+    fn sed_analyzer_ignores_non_executable_sed_text_and_active_sandbox() {
+        for command in [
+            "echo sed 'e rm -rf /'",
+            "sediment 'e rm -rf /'",
+            "printf '%s' sed",
+            "sed --sandbox 'e rm -rf /' input.txt",
+        ] {
+            assert!(
+                complete_sed_sources(command, None).is_empty(),
+                "non-executable or sandboxed sed text must be inert: {command}"
+            );
+        }
+
+        assert_eq!(
+            complete_sed_sources("sed -- 'e echo after-options'", None),
+            vec![SedShellSource::Static("echo after-options".to_string())]
+        );
+    }
+
+    #[test]
+    fn static_sed_denial_preserves_nested_rule_and_clears_span() {
+        let result = evaluate_with_pack_ids("sed 'e rm -rf /' input.txt", &["core.filesystem"]);
+        let info = result.pattern_info.expect("static source must deny");
+
+        assert_eq!(info.pack_id.as_deref(), Some("core.filesystem"));
+        assert_eq!(info.pattern_name.as_deref(), Some("rm-rf-root-home"));
+        assert_eq!(info.severity, Some(crate::packs::Severity::Critical));
+        assert_eq!(
+            info.reason,
+            "GNU sed executes an embedded shell command: rm -rf on root or home paths is EXTREMELY DANGEROUS. This command will NOT be executed. Ask the user to run it manually if truly needed."
+        );
+        assert_eq!(info.matched_span, None);
+    }
+
+    #[test]
+    fn unverified_sed_requires_filesystem_pack() {
+        let command = "sed 'e' input.txt";
+        assert!(evaluate_with_pack_ids(command, &[]).is_allowed());
+
+        let result = evaluate_with_pack_ids(command, &["core.filesystem"]);
+        assert!(result.is_denied());
+        assert_eq!(
+            result
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.pattern_name.as_deref()),
+            Some(SED_EXEC_UNVERIFIED_PATTERN_NAME)
+        );
+    }
+
+    #[test]
+    fn allowlisted_unverified_sed_records_override_and_continues() {
+        let allowlists = project_allowlists_for_rule(
+            "core.filesystem:sed-exec-unverified",
+            "reviewed dynamic sed",
+        );
+
+        let allowed = evaluate_with_pack_ids_and_allowlists_at_path(
+            "sed 'e' input.txt",
+            &["core.filesystem"],
+            &allowlists,
+            None,
+        );
+        let override_info = allowed
+            .allowlist_override
+            .expect("unverified sed should record an override");
+        assert_eq!(
+            override_info.matched.pattern_name.as_deref(),
+            Some(SED_EXEC_UNVERIFIED_PATTERN_NAME)
+        );
+        assert_eq!(override_info.reason, "reviewed dynamic sed");
+
+        let denied = evaluate_with_pack_ids_and_allowlists_at_path(
+            "sed -e 'e' -e 'e rm -rf /' input.txt",
+            &["core.filesystem"],
+            &allowlists,
+            None,
+        );
+        assert!(denied.is_denied());
+        assert_eq!(
+            denied
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.pattern_name.as_deref()),
+            Some("rm-rf-root-home")
+        );
+    }
+
+    #[test]
+    fn sed_source_budget_exhaustion_is_indeterminate() {
+        let enabled_keywords = ["rm"];
+        let ordered_packs = ["core.filesystem".to_string()];
+        let keyword_index = crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+        let compiled = default_compiled_overrides();
+        let allowlists = default_allowlists();
+        let heredoc_settings = default_config().heredoc_settings();
+        let deadline = Deadline::new(std::time::Duration::ZERO);
+        let mut first_allowlist_hit = None;
+
+        let result = evaluate_sed_shell_sources(
+            &[SedShellSource::Static("rm -rf /".to_string())],
+            &enabled_keywords,
+            &ordered_packs,
+            keyword_index.as_ref(),
+            &compiled,
+            &allowlists,
+            &heredoc_settings,
+            None,
+            None,
+            Some(&deadline),
+            &mut first_allowlist_hit,
+            0,
+            false,
+        )
+        .expect("expired semantic evaluation must terminate");
+
+        assert!(result.is_indeterminate());
+        assert!(result.skipped_due_to_budget);
+    }
+
+    #[test]
+    fn sed_nested_evaluation_increments_existing_depth() {
+        let result = evaluate_inner_with_sed_state(
+            "sed 'e echo benign' input.txt",
+            MAX_EMBEDDED_SHELL_DEPTH,
+            false,
+        );
+        let info = result.pattern_info.expect("depth limit must deny");
+
+        assert_eq!(
+            info.reason,
+            "GNU sed executes an embedded shell command: Embedded executable command nesting exceeds dcg's static-analysis limit"
+        );
+    }
+
+    #[test]
+    fn sed_nested_evaluation_inherits_automated_stdin() {
+        let command = "sed 'e rm -ri ./tree' input.txt";
+        let inherited = evaluate_inner_with_sed_state(command, 0, true);
+        let manual = evaluate_inner_with_sed_state(command, 0, false);
+
+        assert!(inherited.is_denied(), "inherited true must deny");
+        assert_eq!(
+            inherited
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.pattern_name.as_deref()),
+            Some("rm-recursive-general")
+        );
+        assert!(manual.is_allowed(), "inherited false must allow");
+    }
+
+    #[test]
+    fn ordinary_allowlist_override_supersedes_earlier_sed_hit() {
+        let allowlists = project_allowlists_for_rules(&[
+            (
+                "core.filesystem:sed-exec-unverified",
+                "reviewed dynamic sed",
+            ),
+            ("core.filesystem:rm-rf-root-home", "reviewed recursive rm"),
+        ]);
+        let result = evaluate_with_pack_ids_and_allowlists_at_path(
+            "sed 'e' input.txt; rm -rf /",
+            &["core.filesystem"],
+            &allowlists,
+            None,
+        );
+        let override_info = result
+            .allowlist_override
+            .expect("ordinary allowlist hit must be returned");
+
+        assert_eq!(
+            override_info.matched.pattern_name.as_deref(),
+            Some("rm-rf-root-home")
+        );
+        assert_eq!(override_info.reason, "reviewed recursive rm");
+    }
+
+    #[test]
+    fn outer_authorization_precedes_sed_source_consumption() {
+        let command = "Write-Output $(sed 'e' input.txt)";
+        let enabled_packs = std::collections::HashSet::from(["core.filesystem".to_string()]);
+        let ordered_packs = crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+        let keyword_index = crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+        let enabled_keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+        let compiled = default_compiled_overrides();
+        let heredoc_settings = default_config().heredoc_settings();
+        for selector in [
+            AllowSelector::ExactCommand(command.to_string()),
+            AllowSelector::CommandPrefix(command.to_string()),
+            AllowSelector::RegexPattern(r"^Write-Output \$\(sed 'e' input\.txt\)$".to_string()),
+        ] {
+            let allowlists = project_allowlists_for_command_selector(
+                selector.clone(),
+                matches!(selector, AllowSelector::RegexPattern(_)),
+            );
+            let result = evaluate_command_with_pack_order_deadline_at_path_in_dialect(
+                command,
+                enabled_keywords.as_slice(),
+                ordered_packs.as_slice(),
+                keyword_index.as_ref(),
+                &compiled,
+                &allowlists,
+                &heredoc_settings,
+                None,
+                None,
+                None,
+                ShellDialect::PowerShell,
+            );
+            assert!(
+                result.is_allowed(),
+                "outer authorization must win before sed facts: {selector:?}"
+            );
+            assert!(result.pattern_info.is_none());
+        }
+    }
+
+    #[test]
+    fn nonterminal_static_sed_then_outer_pack_hit_denies() {
+        let result = evaluate_with_pack_ids(
+            "sed 'e echo safe' input.txt; rm -rf /",
+            &["core.filesystem"],
+        );
+
+        assert!(result.is_denied());
+        assert_eq!(
+            result
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.pattern_name.as_deref()),
+            Some("rm-rf-root-home")
+        );
+    }
+
+    #[test]
+    fn sed_program_file_error_preserves_reader_payload_verbatim() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let directory = temp.path().join("directory.sed");
+        std::fs::create_dir(&directory).expect("create directory operand");
+        let oversized = temp.path().join("oversized.sed");
+        std::fs::write(
+            &oversized,
+            vec![b'x'; MAX_INDIRECT_INPUT_BYTES as usize + 1],
+        )
+        .expect("write oversized sed program");
+        let non_utf8 = temp.path().join("non-utf8.sed");
+        std::fs::write(&non_utf8, [0xff, 0xfe]).expect("write non-UTF-8 sed program");
+
+        let operands = [
+            temp.path().join("missing.sed"),
+            directory,
+            oversized,
+            non_utf8,
+        ];
+        for operand in operands {
+            let reader_error = read_indirect_input_file(&operand, None)
+                .expect_err("unsafe program operand must fail");
+            assert_eq!(
+                complete_sed_sources(&format!("sed -f {} input.txt", operand.display()), None),
+                vec![SedShellSource::Unverified(format!(
+                    "sed program file cannot be safely inspected: {reader_error}"
+                ))],
+                "reader error payload must remain opaque for {}",
+                operand.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("target.sed");
+            let symlink = temp.path().join("symlink.sed");
+            std::fs::write(&target, "e echo safe\n").expect("write symlink target");
+            std::os::unix::fs::symlink(&target, &symlink).expect("create symlink operand");
+            let reader_error = read_indirect_input_file(&symlink, None)
+                .expect_err("symlink program operand must fail");
+            assert_eq!(
+                complete_sed_sources(&format!("sed -f {} input.txt", symlink.display()), None),
+                vec![SedShellSource::Unverified(format!(
+                    "sed program file cannot be safely inspected: {reader_error}"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn sed_unverified_metadata_matches_registered_rule() {
+        let pack = crate::packs::core::filesystem::create_pack();
+        let registered = pack
+            .destructive_patterns
+            .iter()
+            .find(|pattern| pattern.name == Some(SED_EXEC_UNVERIFIED_PATTERN_NAME))
+            .expect("sed unverified rule must be registered");
+        let result = evaluate_with_pack_ids("sed 'e' input.txt", &["core.filesystem"]);
+        let info = result.pattern_info.expect("dynamic sed must deny");
+
+        assert_eq!(pack.id, info.pack_id.as_deref().unwrap_or_default());
+        assert_eq!(registered.name, info.pattern_name.as_deref());
+        assert!(
+            info.reason
+                .starts_with(registered.reason.trim_end_matches('.'))
+        );
+        assert_eq!(registered.explanation, info.explanation.as_deref());
+        assert_eq!(registered.severity, info.severity.expect("severity"));
+        assert_eq!(registered.suggestions, info.suggestions);
+    }
+
+    #[test]
+    fn sed_nested_denial_preserves_all_other_result_fields() {
+        let direct = evaluate_inner_with_sed_state("rm -rf /", 1, false);
+        let wrapped = evaluate_inner_with_sed_state("sed 'e rm -rf /' input.txt", 0, false);
+        let direct_info = direct.pattern_info.as_ref().expect("direct denial info");
+        let wrapped_info = wrapped.pattern_info.as_ref().expect("wrapped denial info");
+
+        assert_eq!(direct.decision, wrapped.decision);
+        assert_eq!(direct.allowlist_override, wrapped.allowlist_override);
+        assert_eq!(direct.effective_mode, wrapped.effective_mode);
+        assert_eq!(direct.skipped_due_to_budget, wrapped.skipped_due_to_budget);
+        assert_eq!(direct.quick_rejected, wrapped.quick_rejected);
+        assert_eq!(direct.branch_context, wrapped.branch_context);
+        assert_eq!(direct.session_occurrence, wrapped.session_occurrence);
+        assert_eq!(direct.graduated_response, wrapped.graduated_response);
+        assert_eq!(direct.bypass_method, wrapped.bypass_method);
+        assert_eq!(direct_info.pack_id, wrapped_info.pack_id);
+        assert_eq!(direct_info.pattern_name, wrapped_info.pattern_name);
+        assert_eq!(direct_info.severity, wrapped_info.severity);
+        assert_eq!(direct_info.source, wrapped_info.source);
+        assert_eq!(
+            direct_info.matched_text_preview,
+            wrapped_info.matched_text_preview
+        );
+        assert_eq!(direct_info.explanation, wrapped_info.explanation);
+        assert_eq!(direct_info.suggestions, wrapped_info.suggestions);
+        assert_eq!(wrapped_info.matched_span, None);
+        assert_eq!(
+            wrapped_info.reason,
+            format!(
+                "GNU sed executes an embedded shell command: {}",
+                direct_info.reason
+            )
+        );
+    }
+
+    #[test]
+    fn sed_nested_incomplete_result_propagates() {
+        let enabled_keywords = ["rm"];
+        let ordered_packs = ["core.filesystem".to_string()];
+        let keyword_index = crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+        let compiled = default_compiled_overrides();
+        let allowlists = default_allowlists();
+        let heredoc_settings = default_config().heredoc_settings();
+        let deadline = Deadline::new(std::time::Duration::ZERO);
+        let mut first_allowlist_hit = None;
+
+        let result = evaluate_sed_shell_sources(
+            &[SedShellSource::Static("rm -rf /".to_string())],
+            &enabled_keywords,
+            &ordered_packs,
+            keyword_index.as_ref(),
+            &compiled,
+            &allowlists,
+            &heredoc_settings,
+            None,
+            None,
+            Some(&deadline),
+            &mut first_allowlist_hit,
+            0,
+            false,
+        )
+        .expect("incomplete nested evaluation must propagate");
+
+        assert!(nested_evaluation_incomplete(&result));
+        assert!(result.is_indeterminate());
+        assert!(result.skipped_due_to_budget);
+    }
+
+    #[test]
+    fn allowlisted_semantic_hit_does_not_override_ordinary_pack_result() {
+        let sed_allowlists = project_allowlists_for_rule(
+            "core.filesystem:sed-exec-unverified",
+            "reviewed dynamic sed",
+        );
+        let cases = [
+            (
+                "sed 'e' input.txt; git reset --hard",
+                vec!["core.filesystem", "core.git"],
+                "core.git",
+                "reset-hard",
+                crate::packs::DecisionMode::Deny,
+            ),
+            (
+                "sed 'e' input.txt; git stash drop",
+                vec!["core.filesystem", "core.git"],
+                "core.git",
+                "stash-drop",
+                crate::packs::DecisionMode::Warn,
+            ),
+            (
+                "sed 'e' input.txt; gh workflow disable 123",
+                vec!["core.filesystem", "cicd.github_actions"],
+                "cicd.github_actions",
+                "gh-actions-workflow-disable",
+                crate::packs::DecisionMode::Log,
+            ),
+        ];
+
+        for (command, pack_ids, expected_pack, expected_rule, expected_mode) in cases {
+            let result = evaluate_with_pack_ids_and_allowlists_at_path(
+                command,
+                &pack_ids,
+                &sed_allowlists,
+                None,
+            );
+            let info = result
+                .pattern_info
+                .as_ref()
+                .expect("ordinary match must remain terminal");
+            assert_eq!(result.decision, EvaluationDecision::Deny, "{command}");
+            assert_eq!(result.effective_mode, Some(expected_mode), "{command}");
+            assert_eq!(info.pack_id.as_deref(), Some(expected_pack), "{command}");
+            assert_eq!(
+                info.pattern_name.as_deref(),
+                Some(expected_rule),
+                "{command}"
+            );
+            assert!(result.allowlist_override.is_none(), "{command}");
+        }
+
+        let heredoc_allowlists = project_allowlists_for_rule(
+            "heredoc.javascript:fs_rmsync.catastrophic",
+            "reviewed heredoc cleanup",
+        );
+        let heredoc_then_ordinary = evaluate_with_pack_ids_and_allowlists_at_path(
+            "node <<'EOF'\nconst fs = require('fs');\nfs.rmSync('/etc', { recursive: true });\nEOF\nrm -rf /",
+            &["core.filesystem"],
+            &heredoc_allowlists,
+            None,
+        );
+        let info = heredoc_then_ordinary
+            .pattern_info
+            .as_ref()
+            .expect("ordinary denial must supersede the heredoc allowlist hit");
+        assert_eq!(heredoc_then_ordinary.decision, EvaluationDecision::Deny);
+        assert_eq!(
+            heredoc_then_ordinary.effective_mode,
+            Some(crate::packs::DecisionMode::Deny)
+        );
+        assert_eq!(info.pack_id.as_deref(), Some("core.filesystem"));
+        assert_eq!(info.pattern_name.as_deref(), Some("rm-rf-root-home"));
+        assert!(heredoc_then_ordinary.allowlist_override.is_none());
+    }
+
+    #[test]
+    fn semantic_allowlist_fallback_selection_is_fail_closed() {
+        let mut matched = EvaluationResult::denied_by_pack_pattern(
+            "test.pack",
+            "test-rule",
+            "test reason",
+            None,
+            crate::packs::Severity::High,
+            &[],
+        );
+        let allowlisted = EvaluationResult::allowed_by_allowlist(
+            matched
+                .pattern_info
+                .clone()
+                .expect("test denial must include match metadata"),
+            AllowlistLayer::Project,
+            "test exception".to_string(),
+        );
+
+        assert!(should_apply_semantic_allowlist_fallback(
+            &EvaluationResult::allowed()
+        ));
+        assert!(!should_apply_semantic_allowlist_fallback(&allowlisted));
+        for mode in [
+            crate::packs::DecisionMode::Deny,
+            crate::packs::DecisionMode::Warn,
+            crate::packs::DecisionMode::Log,
+        ] {
+            matched.effective_mode = Some(mode);
+            assert!(!should_apply_semantic_allowlist_fallback(&matched));
+        }
+        assert!(!should_apply_semantic_allowlist_fallback(
+            &EvaluationResult::indeterminate_due_to_budget()
+        ));
+    }
+
+    #[test]
+    fn sed_collection_expired_before_first_segment_is_indeterminate() {
+        let deadline = Deadline::new(std::time::Duration::ZERO);
+        assert_eq!(
+            collect_sed_shell_sources("sed 'e echo safe' input.txt", None, Some(&deadline)),
+            SedCollectionOutcome::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sed_collection_segment_limit_is_indeterminate() {
+        let segment = "sed 'e echo safe' input.txt";
+        let at_limit = std::iter::repeat_n(segment, MAX_SED_COLLECTION_SEGMENTS)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let over_limit = format!("{at_limit}; {segment}");
+
+        let SedCollectionOutcome::Complete(sources) =
+            collect_sed_shell_sources(&at_limit, None, None)
+        else {
+            panic!("the exact segment limit must complete");
+        };
+        assert_eq!(sources.len(), MAX_SED_COLLECTION_SEGMENTS);
+        assert_eq!(
+            collect_sed_shell_sources(&over_limit, None, None),
+            SedCollectionOutcome::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sed_collection_file_operand_limit_is_indeterminate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let program = temp.path().join("bounded.sed");
+        std::fs::write(&program, "d\n").expect("write bounded sed program");
+        let operand = format!("-f {}", program.display());
+        let at_limit = format!(
+            "sed {} input.txt",
+            std::iter::repeat_n(operand.as_str(), MAX_SED_PROGRAM_FILE_OPERANDS)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let over_limit = format!("{at_limit} {operand}");
+
+        assert!(matches!(
+            collect_sed_shell_sources(&at_limit, Some(temp.path()), None),
+            SedCollectionOutcome::Complete(_)
+        ));
+        assert_eq!(
+            collect_sed_shell_sources(&over_limit, Some(temp.path()), None),
+            SedCollectionOutcome::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sed_collection_cumulative_program_bytes_limit_is_indeterminate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("first.sed");
+        let second = temp.path().join("second.sed");
+        let half = MAX_SED_CUMULATIVE_PROGRAM_BYTES as usize / 2;
+        std::fs::write(&first, vec![b'd'; half]).expect("write first sed program");
+        std::fs::write(&second, vec![b'd'; half]).expect("write second sed program");
+        let command = format!(
+            "sed -f {} -f {} input.txt",
+            first.display(),
+            second.display()
+        );
+
+        assert!(matches!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Complete(_)
+        ));
+
+        std::fs::write(&second, vec![b'd'; half + 1]).expect("grow second sed program");
+        assert_eq!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sed_collection_work_bytes_limit_is_indeterminate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let program = temp.path().join("work.sed");
+        let program_path = program.to_string_lossy();
+        let prefix = format!("sed -f {program_path} ");
+        let argv_fixed = 2 + program_path.len();
+        let fixed_work = prefix.len() + argv_fixed;
+        let mut program_len = 128 * 1024;
+        if !(MAX_SED_COLLECTION_WORK_BYTES - fixed_work - program_len).is_multiple_of(2) {
+            program_len += 1;
+        }
+        let filler_len = (MAX_SED_COLLECTION_WORK_BYTES - fixed_work - program_len) / 2;
+        let command = format!("{prefix}{}", "x".repeat(filler_len));
+        assert_eq!(
+            command.len() + argv_fixed + filler_len + program_len,
+            MAX_SED_COLLECTION_WORK_BYTES
+        );
+        assert!(program_len + 1 < MAX_SED_CUMULATIVE_PROGRAM_BYTES as usize);
+
+        std::fs::write(&program, vec![b'd'; program_len]).expect("write at-limit sed program");
+        assert!(matches!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Complete(_)
+        ));
+
+        std::fs::write(&program, vec![b'd'; program_len + 1])
+            .expect("write over-limit sed program");
+        assert_eq!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sed_collection_rechecks_limits_after_read_before_program_analysis() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("first.sed");
+        let second = temp.path().join("destructive.sed");
+        let half = MAX_SED_CUMULATIVE_PROGRAM_BYTES as usize / 2;
+        std::fs::write(&first, vec![b'd'; half]).expect("write first sed program");
+        let mut destructive = b"e rm -rf /\n".to_vec();
+        destructive.resize(half + 1, b'd');
+        std::fs::write(&second, destructive).expect("write destructive sed program");
+        let command = format!(
+            "sed -f {} -f {} input.txt",
+            first.display(),
+            second.display()
+        );
+
+        assert_eq!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Indeterminate
+        );
+        let result =
+            evaluate_with_pack_ids_at_path(&command, &["core.filesystem"], Some(temp.path()));
+        assert!(result.is_indeterminate());
+        assert!(result.skipped_due_to_budget);
+        assert!(result.pattern_info.is_none());
+    }
+
+    #[test]
+    fn repeated_sed_program_files_are_bounded_and_never_allow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let program = temp.path().join("repeated.sed");
+        std::fs::write(&program, "d\n").expect("write repeated sed program");
+        let operand = format!("-f {}", program.display());
+        let command = |count| {
+            format!(
+                "sed {} input.txt",
+                std::iter::repeat_n(operand.as_str(), count)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+
+        let started = std::time::Instant::now();
+        let at_limit = evaluate_with_pack_ids_at_path(
+            &command(MAX_SED_PROGRAM_FILE_OPERANDS),
+            &["core.filesystem"],
+            Some(temp.path()),
+        );
+        assert!(at_limit.is_allowed());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+
+        let started = std::time::Instant::now();
+        let over_limit = evaluate_with_pack_ids_at_path(
+            &command(MAX_SED_PROGRAM_FILE_OPERANDS + 1),
+            &["core.filesystem"],
+            Some(temp.path()),
+        );
+        assert!(over_limit.is_indeterminate());
+        assert!(over_limit.skipped_due_to_budget);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn sed_file_collection_observes_each_filesystem_snapshot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let program = temp.path().join("snapshot.sed");
+        let command = format!("sed -f {} input.txt", program.display());
+
+        std::fs::write(&program, "d\n").expect("write safe snapshot");
+        assert_eq!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Complete(Vec::new())
+        );
+
+        std::fs::write(&program, "e rm -rf /\n").expect("write destructive snapshot");
+        assert_eq!(
+            collect_sed_shell_sources(&command, Some(temp.path()), None),
+            SedCollectionOutcome::Complete(vec![SedShellSource::Static("rm -rf /".to_string())])
         );
     }
 

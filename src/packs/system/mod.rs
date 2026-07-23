@@ -7,4 +7,5 @@
 
 pub mod disk;
 pub mod permissions;
+pub(crate) mod sed_analyzer;
 pub mod services;

@@ -51,6 +51,14 @@ impl EvalContext {
         Self::from_config(config)
     }
 
+    fn sed() -> Self {
+        let mut config = Config::default();
+        config.heredoc.enabled = Some(false);
+        config.packs.enabled = vec!["core.filesystem".to_string()];
+
+        Self::from_config(config)
+    }
+
     fn from_config(config: Config) -> Self {
         let enabled_packs = config.enabled_pack_ids();
         let ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
@@ -175,6 +183,14 @@ fn prepare_database_cli_fixture() -> tempfile::TempDir {
     ] {
         fs::write(fixture.path().join(name), payload).expect("write database CLI fixture");
     }
+    fixture
+}
+
+fn prepare_sed_fixture() -> tempfile::TempDir {
+    let fixture = tempfile::tempdir().expect("create sed benchmark fixture");
+    fs::write(fixture.path().join("safe.sed"), "d\n").expect("write safe sed fixture");
+    fs::write(fixture.path().join("danger.sed"), "e rm -rf /\n")
+        .expect("write dangerous sed fixture");
     fixture
 }
 
@@ -348,12 +364,80 @@ fn bench_database_cli(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_sed_analysis(c: &mut Criterion) {
+    let ctx = EvalContext::sed();
+    let fixture = prepare_sed_fixture();
+    let fixture_path = fixture.path().display();
+    let operand = format!("-f {fixture_path}/safe.sed");
+    let repeated = |count| {
+        format!(
+            "sed {} input.txt",
+            std::iter::repeat_n(operand.as_str(), count)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    let commands = [
+        (
+            "static_safe",
+            "sed 'e echo safe' input.txt".to_string(),
+            EvaluationDecision::Allow,
+        ),
+        (
+            "static_dangerous",
+            "sed 'e rm -rf /' input.txt".to_string(),
+            EvaluationDecision::Deny,
+        ),
+        (
+            "unverified_inline",
+            "sed 'e' input.txt".to_string(),
+            EvaluationDecision::Deny,
+        ),
+        (
+            "safe_program_file",
+            format!("sed -f {fixture_path}/safe.sed input.txt"),
+            EvaluationDecision::Allow,
+        ),
+        (
+            "dangerous_program_file",
+            format!("sed -f {fixture_path}/danger.sed input.txt"),
+            EvaluationDecision::Deny,
+        ),
+        (
+            "program_files_at_limit",
+            repeated(32),
+            EvaluationDecision::Allow,
+        ),
+        (
+            "program_files_over_limit",
+            repeated(33),
+            EvaluationDecision::Indeterminate,
+        ),
+    ];
+    let mut group = c.benchmark_group("sed_analysis");
+    group.measurement_time(std::time::Duration::from_secs(5));
+
+    for (name, command, expected_decision) in &commands {
+        let result = ctx.evaluate_at_path(command, fixture.path());
+        assert_eq!(
+            result.decision, *expected_decision,
+            "pre-check failed for {name}: {command}"
+        );
+        group.bench_with_input(BenchmarkId::new("latency", name), command, |b, command| {
+            b.iter(|| ctx.evaluate_at_path(black_box(command), fixture.path()));
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_evaluate_command,
     bench_long_command,
     bench_keyword_rejection,
     bench_throughput,
-    bench_database_cli
+    bench_database_cli,
+    bench_sed_analysis
 );
 criterion_main!(benches);

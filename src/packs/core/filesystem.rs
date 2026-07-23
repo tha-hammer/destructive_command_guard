@@ -9,6 +9,16 @@
 use crate::packs::{DestructivePattern, Pack, PatternSuggestion, Platform, SafePattern, Severity};
 use crate::{destructive_pattern, safe_pattern};
 
+pub(crate) const CORE_FILESYSTEM_PACK_ID: &str = "core.filesystem";
+pub(crate) const SED_EXEC_UNVERIFIED_PATTERN_NAME: &str = "sed-exec-unverified";
+pub(crate) const SED_EXEC_UNVERIFIED_REGISTERED_REASON: &str =
+    "GNU sed executes shell input that dcg cannot statically verify.";
+pub(crate) const SED_EXEC_UNVERIFIED_DYNAMIC_REASON_PREFIX: &str =
+    "GNU sed executes shell input that dcg cannot statically verify: ";
+pub(crate) const SED_EXEC_UNVERIFIED_EXPLANATION: &str = "Use a literal sed replacement or inspect the fully rendered shell command before allowing execution. Backreferences, '&', and an empty `e` command depend on runtime input.";
+pub(crate) const SED_EXEC_UNVERIFIED_SEVERITY: Severity = Severity::High;
+pub(crate) const SED_EXEC_UNVERIFIED_SUGGESTIONS: &[PatternSuggestion] = &[];
+
 // ============================================================================
 // Suggestion constants (must be 'static for the pattern struct)
 // ============================================================================
@@ -2807,7 +2817,7 @@ fn path_text_is_root_home(text: &str) -> bool {
 #[must_use]
 pub fn create_pack() -> Pack {
     Pack {
-        id: "core.filesystem".to_string(),
+        id: CORE_FILESYSTEM_PACK_ID.to_string(),
         name: "Core Filesystem",
         description: "Protects against recursive rm commands and equivalent filesystem destruction outside literal temp subdirectories",
         // `find` is included so the quick-reject filter doesn't drop
@@ -3129,13 +3139,14 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // Evaluated explicitly by the GNU sed semantic pass. The regex is
         // intentionally unsatisfiable so ordinary command matching cannot
         // manufacture this finding.
-        destructive_pattern!(
-            "sed-exec-unverified",
-            r"(?!)",
-            "GNU sed executes shell input that dcg cannot statically verify.",
-            High,
-            "Use a literal sed replacement or inspect the fully rendered shell command before allowing execution. Backreferences, '&', and an empty `e` command depend on runtime input."
-        ),
+        DestructivePattern {
+            regex: crate::packs::regex_engine::LazyCompiledRegex::new(r"(?!)"),
+            reason: SED_EXEC_UNVERIFIED_REGISTERED_REASON,
+            name: Some(SED_EXEC_UNVERIFIED_PATTERN_NAME),
+            severity: SED_EXEC_UNVERIFIED_SEVERITY,
+            explanation: Some(SED_EXEC_UNVERIFIED_EXPLANATION),
+            suggestions: SED_EXEC_UNVERIFIED_SUGGESTIONS,
+        },
         // ----- cross-segment sensitive propagation before rm fallbacks -----
         //
         // These patterns must run before the general rm rules below. Otherwise
