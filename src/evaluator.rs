@@ -15502,7 +15502,7 @@ mod tests {
     }
 
     #[test]
-    fn sed_program_files_are_inspected_for_shell_execution() {
+    fn sed_file_operands_are_inspected_for_shell_execution() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dangerous = temp.path().join("dangerous.sed");
         let dynamic = temp.path().join("dynamic.sed");
