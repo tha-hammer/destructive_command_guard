@@ -1449,6 +1449,20 @@ pub(crate) fn windows_filesystem_semantic_decision_in_dialect(
     }
     let mut saw_safe = false;
     let mut saw_unverified = false;
+    if dialect == ShellDialect::PowerShell {
+        // The generic segment splitter treats every `(`/`)` as a statement
+        // separator (needed for POSIX-style subshell grouping), which tears a
+        // `[Type]::Delete(path, $true)` or `<expr>.Delete($true)` call apart
+        // before the per-segment analysis below ever runs, hiding the
+        // recursive-delete argument in a different segment than its callee.
+        // Run the .NET delete rule against the untouched command first, on
+        // its own fresh tokenization, so parens stay intact for it.
+        let whole_command_tokens = tokenize_for_shell_dialect(command, ShellDialect::PowerShell);
+        if let Some(rule) = powershell_dotnet_directory_delete_rule(command, &whole_command_tokens)
+        {
+            return WindowsFilesystemSemanticDecision::Destructive(rule);
+        }
+    }
     let call_analysis = if dialect == ShellDialect::PowerShell {
         let analysis = powershell_call_operator_analysis(command);
         if let Some(decision) = analysis.decision {
