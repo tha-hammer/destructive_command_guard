@@ -59,6 +59,15 @@ use std::sync::{LazyLock, OnceLock};
 /// Unique identifier for a pack (e.g., "core", "database.postgresql").
 pub type PackId = String;
 
+/// Port for pack-owned command-line analyzers that borrow facts from argv.
+pub(crate) trait AnalyzeArgs {
+    type Analysis<'args>
+    where
+        Self: 'args;
+
+    fn analyze_args<'args>(&self, args: &'args [String]) -> Self::Analysis<'args>;
+}
+
 /// Severity level for destructive patterns.
 ///
 /// Severity determines the default decision mode and allowlisting behavior:

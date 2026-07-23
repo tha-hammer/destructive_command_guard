@@ -15,6 +15,9 @@
 //! 6. **Command normalization** - Strip absolute paths from git/rm binaries
 //! 7. **Pack registry** - Check enabled packs (safe patterns first, then destructive)
 //!
+//! Tool-specific CLI grammar belongs under the owning pack. The evaluator only
+//! consumes facts exposed through the shared `AnalyzeArgs` port.
+//!
 //! # Example
 //!
 //! ```ignore
@@ -54,8 +57,18 @@ use crate::normalize::{
     NormalizeTokenKind, PATH_NORMALIZER, QUOTED_PATH_NORMALIZER, ShellDialect, ShellTokenDecoder,
     ShellTokenRole, strip_wrapper_prefixes, tokenize_for_shell_dialect,
 };
+use crate::packs::database::{
+    DatabaseMetaDialect, NestedReferenceScanError, database_backslash_meta_fragments,
+    file_path_may_read_stdin,
+    mongodb_analyzer::{self, MongoCliAnalyzer},
+    mysql_analyzer::{self, MysqlCliAnalyzer},
+    psql_analyzer::{self, PsqlCliAnalyzer},
+    redis_analyzer::RedisCliAnalyzer,
+    sqlite_analyzer::{self, SqliteCliAnalyzer},
+};
 use crate::packs::{
-    PatternSuggestion, REGISTRY, pack_aware_quick_reject, pack_aware_quick_reject_with_normalized,
+    AnalyzeArgs, PatternSuggestion, REGISTRY, pack_aware_quick_reject,
+    pack_aware_quick_reject_with_normalized,
 };
 use crate::pending_exceptions::AllowOnceStore;
 use crate::perf::Deadline;
@@ -7597,18 +7610,22 @@ fn pipe_consumer_pack(command: &str) -> Option<&'static str> {
     let (executable, args) = command_tokens(command)?;
     match executable.as_str() {
         "redis-cli" | "valkey-cli" | "keydb-cli"
-            if analyze_redis_cli_args(&args).reads_stdin_as_code =>
+            if RedisCliAnalyzer.analyze_args(&args).reads_stdin_as_code =>
         {
             Some("database.redis")
         }
-        "psql" if analyze_psql_args(&args).reads_stdin_as_code => Some("database.postgresql"),
-        "mysql" | "mariadb" if analyze_mysql_cli_args(&args).reads_stdin_as_code => {
+        "psql" if PsqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
+            Some("database.postgresql")
+        }
+        "mysql" | "mariadb" if MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mysql")
         }
-        "mongo" | "mongosh" if analyze_mongo_cli_args(&args).reads_stdin_as_code => {
+        "mongo" | "mongosh" if MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
             Some("database.mongodb")
         }
-        "sqlite3" if analyze_sqlite_cli_args(&args).reads_stdin_as_code => Some("database.sqlite"),
+        "sqlite3" if SqliteCliAnalyzer.analyze_args(&args).reads_stdin_as_code => {
+            Some("database.sqlite")
+        }
         "snow"
             if crate::packs::database::snowflake::analyze_snow_sql_args(&args)
                 .reads_stdin_as_code =>
@@ -7691,1340 +7708,6 @@ fn protected_consumer_pack_at_depth(command: &str, shell_depth: usize) -> Option
         }
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct RedisCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-}
-
-fn analyze_redis_cli_args(args: &[String]) -> RedisCliAnalysis<'_> {
-    const VALUE_OPTIONS: &[&str] = &[
-        "-h",
-        "-p",
-        "-t",
-        "-s",
-        "-a",
-        "-u",
-        "-r",
-        "-i",
-        "-n",
-        "-d",
-        "-D",
-        "-X",
-        "--user",
-        "--pass",
-        "--sni",
-        "--cacert",
-        "--cacertdir",
-        "--cert",
-        "--key",
-        "--tls-ciphers",
-        "--tls-ciphersuites",
-        "--show-pushes",
-        "--pipe-timeout",
-        "--pattern",
-        "--quoted-pattern",
-        "--memkeys-samples",
-        "--keystats-samples",
-        "--cursor",
-        "--top",
-        "--count",
-    ];
-    const FLAG_OPTIONS: &[&str] = &[
-        "-2",
-        "-3",
-        "-c",
-        "-e",
-        "-4",
-        "-6",
-        "--tls",
-        "--insecure",
-        "--raw",
-        "--no-raw",
-        "--quoted-input",
-        "--csv",
-        "--json",
-        "--quoted-json",
-        "--verbose",
-        "--no-auth-warning",
-    ];
-    const NON_REPL_FLAGS: &[&str] = &[
-        "--scan",
-        "--bigkeys",
-        "--memkeys",
-        "--keystats",
-        "--hotkeys",
-        "--stat",
-        "--latency",
-        "--latency-history",
-        "--latency-dist",
-        "--replica",
-        "--ldb",
-        "--ldb-sync-mode",
-    ];
-    const NON_REPL_VALUE_OPTIONS: &[&str] = &[
-        "--lru-test",
-        "--rdb",
-        "--functions-rdb",
-        "--intrinsic-latency",
-    ];
-
-    let mut index = 0usize;
-    let mut analysis = RedisCliAnalysis::default();
-    let mut positional_is_command = true;
-    let mut non_repl_mode = false;
-    let mut stdin_argument_mode = false;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            if positional_is_command {
-                if stdin_argument_mode {
-                    analysis
-                        .code_values
-                        .extend(args[index + 1..].iter().map(String::as_str));
-                } else if let Some(command) = args.get(index + 1) {
-                    analysis.code_values.push(command);
-                }
-            }
-            return analysis;
-        }
-        if matches!(arg.as_str(), "--help" | "--version") {
-            return RedisCliAnalysis::default();
-        }
-        if arg == "--pipe" {
-            analysis.reads_stdin_as_code = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if arg == "-x" {
-            // `-x` appends stdin as the final argument of an argv-supplied
-            // command (for example, `SET key <value>`). The bytes are data,
-            // not a second Redis command stream.
-            index += 1;
-            continue;
-        }
-        if arg == "-X" {
-            analysis.reads_stdin_as_code = true;
-            stdin_argument_mode = true;
-            if args.get(index + 1).is_none() {
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if arg == "--askpass" {
-            // Authentication consumes one password from stdin. If no argv
-            // command follows, the normal end-of-parse REPL rule below still
-            // protects the remaining stream; with a command, stdin is data.
-            index += 1;
-            continue;
-        }
-        if arg == "--eval" {
-            // The script path can be /dev/stdin, a process substitution, or a
-            // symlink to fd 0. A pipeline feeding --eval therefore cannot be
-            // proven irrelevant from argv alone.
-            non_repl_mode = true;
-            positional_is_command = false;
-            let Some(script) = args.get(index + 1) else {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            };
-            analysis.file_values.push(script);
-            analysis.reads_stdin_as_code |= file_path_may_read_stdin(script);
-            index += 2;
-            continue;
-        }
-        if arg == "--cluster" {
-            non_repl_mode = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if NON_REPL_VALUE_OPTIONS.contains(&arg.as_str()) {
-            non_repl_mode = true;
-            positional_is_command = false;
-            if args.get(index + 1).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if NON_REPL_FLAGS.contains(&arg.as_str()) {
-            non_repl_mode = true;
-            positional_is_command = false;
-            index += 1;
-            continue;
-        }
-        if VALUE_OPTIONS.contains(&arg.as_str()) {
-            if args.get(index + 1).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 2;
-            continue;
-        }
-        if FLAG_OPTIONS.contains(&arg.as_str()) {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            // Unknown/future options may consume one or more operands. Treat
-            // every remaining token as a potential code-bearing argument and
-            // keep stdin protected instead of guessing an arity.
-            analysis.reads_stdin_as_code = true;
-            analysis
-                .code_values
-                .extend(args[index..].iter().map(String::as_str));
-            return analysis;
-        }
-        if positional_is_command {
-            if stdin_argument_mode {
-                analysis
-                    .code_values
-                    .extend(args[index..].iter().map(String::as_str));
-            } else {
-                analysis.code_values.push(arg);
-                if arg.eq_ignore_ascii_case("EVAL") {
-                    if let Some(script) = args.get(index + 1) {
-                        analysis.code_values.push(script);
-                    }
-                } else if arg.eq_ignore_ascii_case("FUNCTION")
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|subcommand| subcommand.eq_ignore_ascii_case("LOAD"))
-                {
-                    if let Some(library) = args.get(index + 2) {
-                        analysis.code_values.push(library);
-                    }
-                }
-            }
-        }
-        return analysis;
-    }
-    if !non_repl_mode && !stdin_argument_mode {
-        analysis.reads_stdin_as_code = true;
-    }
-    analysis
-}
-
-#[derive(Debug, Default)]
-struct PsqlCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-    no_psqlrc: bool,
-    skips_startup_files: bool,
-}
-
-fn analyze_psql_args(args: &[String]) -> PsqlCliAnalysis<'_> {
-    const LONG_VALUE_OPTIONS: &[&str] = &[
-        "command",
-        "dbname",
-        "file",
-        "set",
-        "variable",
-        "log-file",
-        "output",
-        "field-separator",
-        "pset",
-        "record-separator",
-        "table-attr",
-        "host",
-        "port",
-        "username",
-    ];
-    const LONG_FLAG_OPTIONS: &[&str] = &[
-        "no-psqlrc",
-        "single-transaction",
-        "echo-all",
-        "echo-errors",
-        "echo-queries",
-        "echo-hidden",
-        "no-readline",
-        "quiet",
-        "single-step",
-        "single-line",
-        "no-align",
-        "csv",
-        "html",
-        "tuples-only",
-        "expanded",
-        "field-separator-zero",
-        "record-separator-zero",
-        "no-password",
-        "password",
-    ];
-    const SHORT_VALUE_OPTIONS: &[char] = &[
-        'c', 'd', 'f', 'v', 'L', 'o', 'F', 'P', 'R', 'T', 'h', 'p', 'U',
-    ];
-    const SHORT_FLAG_OPTIONS: &[char] = &[
-        'X', '1', 'a', 'b', 'e', 'E', 'n', 'q', 's', 'S', 'A', 'H', 't', 'x', 'z', '0', 'w', 'W',
-    ];
-
-    let mut analysis = PsqlCliAnalysis::default();
-    let mut has_command = false;
-    let mut has_file = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            index += 1;
-            continue;
-        }
-
-        if matches!(
-            arg.as_str(),
-            "-V" | "--version" | "-?" | "--help" | "-l" | "--list"
-        ) || arg.starts_with("--help=")
-        {
-            analysis.skips_startup_files = true;
-            return analysis;
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if LONG_VALUE_OPTIONS.contains(&name) {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                match name {
-                    "command" => {
-                        has_command = true;
-                        analysis.code_values.push(value);
-                    }
-                    "file" => {
-                        has_file = true;
-                        analysis.file_values.push(value);
-                    }
-                    _ => {}
-                }
-                index += 1;
-                continue;
-            }
-            if LONG_FLAG_OPTIONS.contains(&name) && attached.is_none() {
-                analysis.no_psqlrc |= name == "no-psqlrc";
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if SHORT_VALUE_OPTIONS.contains(&option) {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                match option {
-                    'c' => {
-                        has_command = true;
-                        analysis.code_values.push(value);
-                    }
-                    'f' => {
-                        has_file = true;
-                        analysis.file_values.push(value);
-                    }
-                    _ => {}
-                }
-                index += 1;
-                continue;
-            }
-            if short.chars().all(|flag| SHORT_FLAG_OPTIONS.contains(&flag)) {
-                analysis.no_psqlrc |= short.contains('X');
-                index += 1;
-                continue;
-            }
-        }
-
-        // Unknown/future option arity is ambiguous. It might consume a token
-        // that looks like -c/-f, so never infer that stdin is disabled.
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    for &command in &analysis.code_values {
-        for include in psql_code_file_references(command) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = (!has_command && !has_file)
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn psql_code_file_references(command: &str) -> Vec<CommandFileOperand<'_>> {
-    command
-        .lines()
-        .filter_map(|line| {
-            command_file_operand(line, &["\\i", "\\ir", "\\include", "\\include_relative"])
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandFileOperand<'a> {
-    Path(&'a str),
-    Missing,
-}
-
-fn command_file_operand<'a>(line: &'a str, commands: &[&str]) -> Option<CommandFileOperand<'a>> {
-    let trimmed = line.trim_start();
-    let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let command = &trimmed[..command_end];
-    if !commands.contains(&command) {
-        return None;
-    }
-
-    let remainder = trimmed[command_end..].trim();
-    if remainder.is_empty() {
-        return Some(CommandFileOperand::Missing);
-    }
-    let operand = match remainder.as_bytes().first().copied() {
-        Some(quote @ (b'\'' | b'"')) => remainder[1..]
-            .find(char::from(quote))
-            .map(|end| &remainder[1..=end]),
-        _ => remainder
-            .find(char::is_whitespace)
-            .map_or(Some(remainder), |end| Some(&remainder[..end])),
-    };
-    Some(
-        operand
-            .filter(|value| !value.is_empty())
-            .map_or(CommandFileOperand::Missing, CommandFileOperand::Path),
-    )
-}
-
-fn file_path_may_read_stdin(path: &str) -> bool {
-    let normalized = path.trim().trim_matches(['\'', '"']);
-    matches!(
-        normalized,
-        "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
-    ) || normalized.starts_with("/dev/fd/0/")
-        || normalized.starts_with("/proc/self/fd/0/")
-}
-
-#[derive(Debug, Default)]
-struct MysqlCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_mysql_cli_args(args: &[String]) -> MysqlCliAnalysis<'_> {
-    const LONG_VALUE_OPTIONS: &[&str] = &[
-        "authentication-oci-client-config-profile",
-        "bind-address",
-        "character-sets-dir",
-        "compression-algorithms",
-        "connect-timeout",
-        "database",
-        "default-auth",
-        "default-character-set",
-        "defaults-extra-file",
-        "defaults-file",
-        "defaults-group-suffix",
-        "delimiter",
-        "dns-srv-name",
-        "histignore",
-        "host",
-        "load-data-local-dir",
-        "login-path",
-        "max-allowed-packet",
-        "max-join-size",
-        "net-buffer-length",
-        "network-namespace",
-        "oci-config-file",
-        "otel_bsp_max_export_batch_size",
-        "otel_bsp_max_queue_size",
-        "otel_bsp_schedule_delay",
-        "otel_exporter_otlp_traces_certificates",
-        "otel_exporter_otlp_traces_client_certificates",
-        "otel_exporter_otlp_traces_client_key",
-        "otel_exporter_otlp_traces_compression",
-        "otel_exporter_otlp_traces_endpoint",
-        "otel_exporter_otlp_traces_headers",
-        "otel_exporter_otlp_traces_protocol",
-        "otel_exporter_otlp_traces_timeout",
-        "otel_log_level",
-        "otel_resource_attributes",
-        "plugin-authentication-kerberos-client-mode",
-        "plugin-dir",
-        "port",
-        "prompt",
-        "protocol",
-        "register-factor",
-        "select-limit",
-        "server-public-key-path",
-        "shared-memory-base-name",
-        "socket",
-        "ssl-ca",
-        "ssl-capath",
-        "ssl-cert",
-        "ssl-cipher",
-        "ssl-crl",
-        "ssl-crlpath",
-        "ssl-fips-mode",
-        "ssl-key",
-        "ssl-mode",
-        "ssl-session-data",
-        "tee",
-        "tls-ciphersuites",
-        "tls-sni-servername",
-        "tls-version",
-        "user",
-        "zstd-compression-level",
-    ];
-    const LONG_FLAG_OPTIONS: &[&str] = &[
-        "auto-rehash",
-        "auto-vertical-output",
-        "batch",
-        "binary-as-hex",
-        "binary-mode",
-        "column-names",
-        "column-type-info",
-        "commands",
-        "comments",
-        "compress",
-        "connect-expired-password",
-        "debug",
-        "debug-check",
-        "debug-info",
-        "disable-auto-rehash",
-        "disable-named-commands",
-        "enable-cleartext-plugin",
-        "force",
-        "get-server-public-key",
-        "html",
-        "i-am-a-dummy",
-        "ignore-spaces",
-        "line-numbers",
-        "local-infile",
-        "named-commands",
-        "no-auto-rehash",
-        "no-beep",
-        "no-defaults",
-        "no-login-paths",
-        "one-database",
-        "pager",
-        "plugin-authentication-webauthn-client-preserve-privacy",
-        "pipe",
-        "quick",
-        "raw",
-        "reconnect",
-        "safe-updates",
-        "show-warnings",
-        "sigint-ignore",
-        "silent",
-        "ssl",
-        "ssl-session-data-continue-on-failed-reuse",
-        "syslog",
-        "system-command",
-        "table",
-        "telemetry_client",
-        "unbuffered",
-        "verbose",
-        "vertical",
-        "wait",
-        "xml",
-    ];
-    const SHORT_VALUE_OPTIONS: &[char] = &['D', 'h', 'P', 'S', 'u'];
-    const SHORT_FLAG_OPTIONS: &[char] = &[
-        'A', 'B', 'C', 'E', 'f', 'G', 'H', 'i', 'n', 'N', 'q', 'r', 's', 't', 'U', 'v', 'w', 'X',
-    ];
-
-    let mut analysis = MysqlCliAnalysis::default();
-    let mut has_execute = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-?" | "--help" | "-V" | "--version")
-            || matches!(arg.as_str(), "--print-defaults" | "--otel-help")
-        {
-            return MysqlCliAnalysis::default();
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if matches!(name, "execute" | "init-command" | "init-command-add") {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                analysis.code_values.push(value);
-                has_execute |= name == "execute";
-                index += 1;
-                continue;
-            }
-            if LONG_VALUE_OPTIONS.contains(&name) {
-                let value = attached.or_else(|| args.get(index + 1).map(String::as_str));
-                if attached.is_none() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                if matches!(name, "defaults-file" | "defaults-extra-file") {
-                    analysis
-                        .file_values
-                        .push(value.expect("required option value was checked"));
-                }
-                index += 1;
-                continue;
-            }
-            if matches!(name, "password" | "password1" | "password2" | "password3")
-                || LONG_FLAG_OPTIONS.contains(&name)
-                || (name.starts_with("skip-") && attached.is_none())
-            {
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if option == 'e' {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                analysis.code_values.push(value);
-                has_execute = true;
-                index += 1;
-                continue;
-            }
-            if SHORT_VALUE_OPTIONS.contains(&option) {
-                if attached.is_empty() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if option == 'p' || (SHORT_FLAG_OPTIONS.contains(&option) && attached.is_empty()) {
-                index += 1;
-                continue;
-            }
-        }
-
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    for &code in &analysis.code_values {
-        for include in mysql_code_file_references(code) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = !has_execute
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn mysql_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
-    code.lines()
-        .flat_map(|line| line.split(';'))
-        .filter_map(|statement| command_file_operand(statement, &["source", "\\."]))
-        .collect()
-}
-
-#[derive(Debug, Default)]
-struct MongoCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_mongo_cli_args(args: &[String]) -> MongoCliAnalysis<'_> {
-    const VALUE_OPTIONS: &[&str] = &[
-        "apiVersion",
-        "authenticationDatabase",
-        "authenticationMechanism",
-        "awsAccessKeyId",
-        "awsSecretAccessKey",
-        "awsSessionToken",
-        "browser",
-        "cryptSharedLibPath",
-        "gssapiServiceName",
-        "host",
-        "keyVaultNamespace",
-        "port",
-        "sspiHostnameCanonicalization",
-        "tlsCAFile",
-        "tlsCRLFile",
-        "tlsCertificateKeyFile",
-        "tlsCertificateKeyFilePassword",
-        "tlsCertificateSelector",
-        "tlsDisabledProtocols",
-        "username",
-    ];
-    const FLAG_OPTIONS: &[&str] = &[
-        "apiDeprecationErrors",
-        "apiStrict",
-        "nodb",
-        "no-browser",
-        "no-quiet",
-        "norc",
-        "oidcDumpTokens",
-        "oidcIdTokenAsAccessToken",
-        "oidcNoNonce",
-        "oidcTrustedEndpoint",
-        "quiet",
-        "retryWrites",
-        "skipStartupWarnings",
-        "tls",
-        "tlsAllowInvalidCertificates",
-        "tlsAllowInvalidHostnames",
-        "tlsUseSystemCA",
-        "verbose",
-    ];
-
-    let mut analysis = MongoCliAnalysis::default();
-    let mut positionals = Vec::new();
-    let mut shell_after_program = false;
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') || arg == "-" {
-            positionals.push(arg.as_str());
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "--build-info") {
-            return MongoCliAnalysis::default();
-        }
-        if arg == "--shell" {
-            shell_after_program = true;
-            index += 1;
-            continue;
-        }
-
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
-            if matches!(name, "eval" | "file") {
-                let value = if let Some(value) = attached {
-                    value
-                } else if let Some(value) = args.get(index + 1) {
-                    index += 1;
-                    value
-                } else {
-                    analysis.reads_stdin_as_code = true;
-                    return analysis;
-                };
-                if name == "eval" {
-                    analysis.code_values.push(value);
-                } else {
-                    analysis.file_values.push(value);
-                }
-                index += 1;
-                continue;
-            }
-            if matches!(name, "json" | "oidcFlows" | "oidcRedirectUri") {
-                // These options accept attached values (`--json=relaxed`) but
-                // their bare forms do not consume a following option.
-                index += 1;
-                continue;
-            }
-            if name == "password" {
-                if attached.is_none()
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|value| !value.starts_with('-'))
-                {
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if VALUE_OPTIONS.contains(&name) {
-                if attached.is_none() {
-                    if args.get(index + 1).is_none() {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-            if FLAG_OPTIONS.contains(&name) {
-                index += 1;
-                continue;
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut chars = short.chars();
-            let option = chars.next().unwrap_or_default();
-            let attached = chars.as_str();
-            if option == 'f' {
-                let value = if attached.is_empty() {
-                    if let Some(value) = args.get(index + 1) {
-                        index += 1;
-                        value.as_str()
-                    } else {
-                        analysis.reads_stdin_as_code = true;
-                        return analysis;
-                    }
-                } else {
-                    attached.strip_prefix('=').unwrap_or(attached)
-                };
-                analysis.file_values.push(value);
-                index += 1;
-                continue;
-            }
-            if matches!(option, 'p' | 'u') {
-                if attached.is_empty()
-                    && args
-                        .get(index + 1)
-                        .is_some_and(|value| !value.starts_with('-'))
-                {
-                    index += 1;
-                }
-                index += 1;
-                continue;
-            }
-        }
-
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    let positional_index = usize::from(positionals.first().is_some_and(|value| {
-        value.starts_with("mongodb://")
-            || value.starts_with("mongodb+srv://")
-            || !looks_like_javascript_file(value)
-    }));
-    analysis
-        .file_values
-        .extend(positionals[positional_index..].iter().copied());
-    for &code in &analysis.code_values {
-        for include in mongo_load_file_references(code) {
-            match include {
-                Some(path) => analysis.file_values.push(path),
-                None => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    let has_program = !analysis.code_values.is_empty() || !analysis.file_values.is_empty();
-    analysis.reads_stdin_as_code = shell_after_program
-        || !has_program
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn looks_like_javascript_file(value: &str) -> bool {
-    Path::new(value).extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("js")
-            || extension.eq_ignore_ascii_case("mjs")
-            || extension.eq_ignore_ascii_case("cjs")
-            || extension.eq_ignore_ascii_case("mongodb")
-    })
-}
-
-fn mongo_load_file_references(code: &str) -> Vec<Option<&str>> {
-    let mut references = Vec::new();
-    if (code.contains("globalThis[") || code.contains("this[")) && code.contains("load") {
-        references.push(None);
-    }
-    let bytes = code.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            index = javascript_line_comment_end(code, index + 2);
-            continue;
-        }
-        if bytes[index] == b'/'
-            && bytes.get(index + 1) != Some(&b'*')
-            && javascript_regex_can_start(code, index)
-        {
-            let Some(end) = skip_javascript_regex(code, index) else {
-                references.push(None);
-                break;
-            };
-            index = end;
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            let body_start = index + 2;
-            match code[body_start..].find("*/") {
-                Some(offset) => {
-                    index = body_start + offset + 2;
-                }
-                None => {
-                    index = bytes.len();
-                }
-            }
-            continue;
-        }
-        if matches!(bytes[index], b'\'' | b'"' | b'`') {
-            let start = index;
-            index = skip_javascript_string(code, index).unwrap_or(bytes.len());
-            if bytes[start] == b'`'
-                && code[start..index].contains("${")
-                && ["load", "\\u", "eval", "Function", "globalThis", "this["]
-                    .iter()
-                    .any(|marker| code[start..index].contains(marker))
-            {
-                references.push(None);
-            }
-            continue;
-        }
-        if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'u') {
-            references.push(None);
-            index += 2;
-            continue;
-        }
-        if bytes[index].is_ascii_alphabetic() || matches!(bytes[index], b'_' | b'$') {
-            let start = index;
-            index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'$'))
-            {
-                index += 1;
-            }
-            let identifier = &code[start..index];
-            if matches!(identifier, "eval" | "Function") {
-                if skip_javascript_trivia(code, index)
-                    .is_some_and(|open| bytes.get(open) == Some(&b'('))
-                {
-                    references.push(None);
-                }
-                continue;
-            }
-            if identifier != "load" {
-                continue;
-            }
-            let Some(open) = skip_javascript_trivia(code, index) else {
-                references.push(None);
-                break;
-            };
-            if bytes.get(open) != Some(&b'(') {
-                references.push(None);
-                index = open.saturating_add(1);
-                continue;
-            }
-            let Some(value_start) = skip_javascript_trivia(code, open + 1) else {
-                references.push(None);
-                break;
-            };
-            let Some(quote @ (b'\'' | b'"')) = bytes.get(value_start).copied() else {
-                references.push(None);
-                index = open + 1;
-                continue;
-            };
-            let content_start = value_start + 1;
-            let mut cursor = content_start;
-            let mut escaped = false;
-            while cursor < bytes.len() && bytes[cursor] != quote {
-                if bytes[cursor] == b'\\' {
-                    escaped = true;
-                    let Some(next) = code[cursor + 1..].chars().next() else {
-                        references.push(None);
-                        return references;
-                    };
-                    cursor += 1 + next.len_utf8();
-                } else {
-                    let Some(ch) = code[cursor..].chars().next() else {
-                        break;
-                    };
-                    cursor += ch.len_utf8();
-                }
-            }
-            if cursor >= bytes.len() {
-                references.push(None);
-                break;
-            }
-            let Some(close) = skip_javascript_trivia(code, cursor + 1) else {
-                references.push(None);
-                break;
-            };
-            if escaped || bytes.get(close) != Some(&b')') {
-                references.push(None);
-            } else {
-                references.push(Some(&code[content_start..cursor]));
-            }
-            index = close.saturating_add(1);
-            continue;
-        }
-        let Some(ch) = code[index..].chars().next() else {
-            break;
-        };
-        index += ch.len_utf8();
-    }
-    references
-}
-
-fn skip_javascript_string(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let quote = *bytes.get(start)?;
-    let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            let next = code[index + 1..].chars().next()?;
-            index += 1 + next.len_utf8();
-            continue;
-        }
-        if bytes[index] == quote {
-            return Some(index + 1);
-        }
-        let ch = code[index..].chars().next()?;
-        index += ch.len_utf8();
-    }
-    None
-}
-
-fn javascript_regex_can_start(code: &str, slash: usize) -> bool {
-    let prefix = code[..slash].trim_end();
-    let Some(last) = prefix.chars().next_back() else {
-        return true;
-    };
-    if matches!(
-        last,
-        '(' | '['
-            | '{'
-            | '='
-            | ','
-            | ':'
-            | ';'
-            | '!'
-            | '&'
-            | '|'
-            | '?'
-            | '+'
-            | '-'
-            | '*'
-            | '%'
-            | '^'
-            | '~'
-            | '<'
-            | '>'
-    ) {
-        return true;
-    }
-    let word_start = prefix
-        .rfind(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '$'))
-        .map_or(0, |index| index + 1);
-    matches!(
-        &prefix[word_start..],
-        "return"
-            | "throw"
-            | "case"
-            | "delete"
-            | "void"
-            | "typeof"
-            | "yield"
-            | "await"
-            | "else"
-            | "do"
-            | "in"
-            | "instanceof"
-            | "new"
-    )
-}
-
-fn skip_javascript_regex(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let mut index = start + 1;
-    let mut in_class = false;
-    while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            let next = code[index + 1..].chars().next()?;
-            index += 1 + next.len_utf8();
-            continue;
-        }
-        if bytes[index] == b'[' {
-            in_class = true;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b']' {
-            in_class = false;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'/' && !in_class {
-            index += 1;
-            while bytes.get(index).is_some_and(u8::is_ascii_alphabetic) {
-                index += 1;
-            }
-            return Some(index);
-        }
-        if matches!(bytes[index], b'\n' | b'\r') {
-            return None;
-        }
-        let ch = code[index..].chars().next()?;
-        if matches!(ch, '\u{2028}' | '\u{2029}') {
-            return None;
-        }
-        index += ch.len_utf8();
-    }
-    None
-}
-
-fn skip_javascript_trivia(code: &str, mut index: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    loop {
-        while let Some(ch) = code[index..].chars().next() {
-            if !ch.is_whitespace() && ch != '\u{feff}' {
-                break;
-            }
-            index += ch.len_utf8();
-        }
-        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'/') {
-            index = javascript_line_comment_end(code, index + 2);
-            continue;
-        }
-        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'*') {
-            let end = code[index + 2..].find("*/")?;
-            index += 2 + end + 2;
-            continue;
-        }
-        return Some(index);
-    }
-}
-
-fn javascript_line_comment_end(code: &str, start: usize) -> usize {
-    code[start..]
-        .char_indices()
-        .find(|(_, ch)| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-        .map_or(code.len(), |(offset, ch)| start + offset + ch.len_utf8())
-}
-
-#[derive(Debug, Default)]
-struct SqliteCliAnalysis<'a> {
-    code_values: Vec<&'a str>,
-    file_values: Vec<&'a str>,
-    reads_stdin_as_code: bool,
-    has_unverified_file_source: bool,
-}
-
-fn analyze_sqlite_cli_args(args: &[String]) -> SqliteCliAnalysis<'_> {
-    const ONE_VALUE_OPTIONS: &[&str] = &[
-        "cmd",
-        "escape",
-        "heap",
-        "init",
-        "maxsize",
-        "mmap",
-        "newline",
-        "nonce",
-        "nullvalue",
-        "separator",
-        "vfs",
-    ];
-    const TWO_VALUE_OPTIONS: &[&str] = &["lookaside", "pagecache"];
-    const FLAG_OPTIONS: &[&str] = &[
-        "append",
-        "ascii",
-        "bail",
-        "batch",
-        "box",
-        "column",
-        "csv",
-        "deserialize",
-        "echo",
-        "header",
-        "noheader",
-        "html",
-        "ifexists",
-        "interactive",
-        "json",
-        "line",
-        "list",
-        "markdown",
-        "memtrace",
-        "nofollow",
-        "no-rowid-in-view",
-        "pcachetrace",
-        "quote",
-        "readonly",
-        "safe",
-        "stats",
-        "table",
-        "tabs",
-        "unsafe-testing",
-        "vfstrace",
-        "zip",
-        "no-utf8",
-        "utf8",
-    ];
-
-    let mut analysis = SqliteCliAnalysis::default();
-    let mut positionals = Vec::new();
-    let mut options_ended = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = &args[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-        if options_ended || !arg.starts_with('-') {
-            positionals.push(arg.as_str());
-            index += 1;
-            continue;
-        }
-
-        if arg == "-A" || arg.starts_with("-A") || arg == "--A" {
-            return SqliteCliAnalysis::default();
-        }
-        let option = arg
-            .strip_prefix("--")
-            .or_else(|| arg.strip_prefix('-'))
-            .unwrap_or_default();
-        if matches!(option, "help" | "version") {
-            return SqliteCliAnalysis::default();
-        }
-        if ONE_VALUE_OPTIONS.contains(&option) {
-            let Some(value) = args.get(index + 1) else {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            };
-            match option {
-                "cmd" => analysis.code_values.push(value),
-                "init" => analysis.file_values.push(value),
-                _ => {}
-            }
-            index += 2;
-            continue;
-        }
-        if TWO_VALUE_OPTIONS.contains(&option) {
-            if args.get(index + 2).is_none() {
-                analysis.reads_stdin_as_code = true;
-                return analysis;
-            }
-            index += 3;
-            continue;
-        }
-        if FLAG_OPTIONS.contains(&option) {
-            index += 1;
-            continue;
-        }
-
-        // Unknown/future option arity is ambiguous. Preserve every remaining
-        // token as a possible code-bearing operand and fail closed for stdin.
-        analysis.reads_stdin_as_code = true;
-        analysis
-            .code_values
-            .extend(args[index..].iter().map(String::as_str));
-        return analysis;
-    }
-
-    analysis
-        .code_values
-        .extend(positionals.iter().skip(1).copied());
-    for &code in &analysis.code_values {
-        for include in sqlite_code_file_references(code) {
-            match include {
-                CommandFileOperand::Path(path) => analysis.file_values.push(path),
-                CommandFileOperand::Missing => analysis.has_unverified_file_source = true,
-            }
-        }
-    }
-    analysis.reads_stdin_as_code = positionals.len() <= 1
-        || analysis
-            .file_values
-            .iter()
-            .any(|path| file_path_may_read_stdin(path));
-    analysis
-}
-
-fn sqlite_code_file_references(code: &str) -> Vec<CommandFileOperand<'_>> {
-    code.lines()
-        .filter_map(|line| command_file_operand(line, &[".rea", ".read"]))
-        .collect()
 }
 
 fn is_literal_pipeline_passthrough(command: &str) -> bool {
@@ -10261,7 +8944,7 @@ fn command_argument_payloads(
                 .is_some_and(|analysis| analysis.local_only),
         });
     }
-    let psql_analysis = (executable == "psql").then(|| analyze_psql_args(&args));
+    let psql_analysis = (executable == "psql").then(|| PsqlCliAnalyzer.analyze_args(&args));
     if psql_analysis
         .as_ref()
         .is_some_and(|analysis| !analysis.no_psqlrc && !analysis.skips_startup_files)
@@ -10585,27 +9268,32 @@ fn env_split_string_assignment(
 
 fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'static str, &'a str)> {
     match executable {
-        "redis-cli" | "valkey-cli" | "keydb-cli" => analyze_redis_cli_args(args)
+        "redis-cli" | "valkey-cli" | "keydb-cli" => RedisCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.redis", value))
             .collect(),
-        "psql" => analyze_psql_args(args)
+        "psql" => PsqlCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.postgresql", value))
             .collect(),
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args)
+        "mysql" | "mariadb" => MysqlCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.mysql", value))
             .collect(),
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args)
+        "mongo" | "mongosh" => MongoCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.mongodb", value))
             .collect(),
-        "sqlite3" => analyze_sqlite_cli_args(args)
+        "sqlite3" => SqliteCliAnalyzer
+            .analyze_args(args)
             .code_values
             .into_iter()
             .map(|value| ("database.sqlite", value))
@@ -10621,27 +9309,32 @@ fn code_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
 
 fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'static str, &'a str)> {
     match executable {
-        "redis-cli" | "valkey-cli" | "keydb-cli" => analyze_redis_cli_args(args)
+        "redis-cli" | "valkey-cli" | "keydb-cli" => RedisCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.redis", value))
             .collect(),
-        "psql" => analyze_psql_args(args)
+        "psql" => PsqlCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.postgresql", value))
             .collect(),
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args)
+        "mysql" | "mariadb" => MysqlCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.mysql", value))
             .collect(),
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args)
+        "mongo" | "mongosh" => MongoCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.mongodb", value))
             .collect(),
-        "sqlite3" => analyze_sqlite_cli_args(args)
+        "sqlite3" => SqliteCliAnalyzer
+            .analyze_args(args)
             .file_values
             .into_iter()
             .map(|value| ("database.sqlite", value))
@@ -10657,10 +9350,26 @@ fn file_argument_slots<'a>(executable: &str, args: &'a [String]) -> Vec<(&'stati
 
 fn unverified_embedded_file_source(executable: &str, args: &[String]) -> bool {
     match executable {
-        "psql" => analyze_psql_args(args).has_unverified_file_source,
-        "mysql" | "mariadb" => analyze_mysql_cli_args(args).has_unverified_file_source,
-        "mongo" | "mongosh" => analyze_mongo_cli_args(args).has_unverified_file_source,
-        "sqlite3" => analyze_sqlite_cli_args(args).has_unverified_file_source,
+        "psql" => {
+            PsqlCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
+        "mysql" | "mariadb" => {
+            MysqlCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
+        "mongo" | "mongosh" => {
+            MongoCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
+        "sqlite3" => {
+            SqliteCliAnalyzer
+                .analyze_args(args)
+                .has_unverified_file_source
+        }
         "snow" => crate::packs::database::snowflake::analyze_snow_sql_args(args)
             .unverified_reason
             .is_some(),
@@ -11080,73 +9789,67 @@ fn database_nested_file_references(
     let mut references = Vec::new();
     match pack_id {
         "database.postgresql" => {
-            let mut changed_directory = false;
-            for trimmed in
-                database_backslash_meta_fragments(payload, DatabaseMetaDialect::PostgreSql)
-            {
-                if command_file_operand(trimmed, &["\\cd"]).is_some() {
-                    changed_directory = true;
-                    continue;
+            let scanned = psql_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicPostgresqlPath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
-                let candidates = [
-                    ("\\ir", true),
-                    ("\\include_relative", true),
-                    ("\\i", false),
-                    ("\\include", false),
-                ];
-                for (command, relative_to_parent) in candidates {
-                    let Some(operand) = command_file_operand(trimmed, &[command]) else {
-                        continue;
-                    };
-                    let path = database_include_operand(pack_id, operand)?;
-                    if changed_directory && path.is_relative() {
-                        return Err(
-                            "a psql include follows \\cd, so its effective directory cannot be proven statically"
-                                .to_string(),
-                        );
-                    }
-                    references.push(NestedDatabaseFile {
-                        path,
-                        relative_to_parent,
-                    });
-                    break;
-                }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.mysql" => {
-            let statements = payload.lines().flat_map(|line| line.split(';')).chain(
-                database_backslash_meta_fragments(payload, DatabaseMetaDialect::MySql),
-            );
-            for statement in statements {
-                if let Some(operand) = command_file_operand(statement, &["source", "\\."]) {
-                    references.push(NestedDatabaseFile {
-                        path: database_include_operand(pack_id, operand)?,
-                        relative_to_parent: false,
-                    });
+            let scanned = mysql_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicMysqlPath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.mongodb" => {
-            for reference in mongo_load_file_references(payload) {
-                let Some(path) = reference else {
-                    return Err(
-                        "a MongoDB load() call does not contain one static quoted path".to_string(),
-                    );
-                };
+            let scanned = mongodb_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
+                }
                 references.push(NestedDatabaseFile {
-                    path: PathBuf::from(path),
-                    relative_to_parent: false,
+                    path: PathBuf::from(reference.path),
+                    relative_to_parent: reference.relative_to_parent,
                 });
             }
         }
         "database.sqlite" => {
-            for line in payload.lines() {
-                if let Some(operand) = command_file_operand(line, &[".rea", ".read"]) {
-                    references.push(NestedDatabaseFile {
-                        path: database_include_operand(pack_id, operand)?,
-                        relative_to_parent: false,
-                    });
+            let scanned = sqlite_analyzer::scan_nested_references(payload)
+                .map_err(|error| error.stable_reason().to_owned())?;
+            for reference in scanned {
+                let path = evaluator_nested_reference_path(
+                    reference.path,
+                    NestedReferenceScanError::DynamicSqlitePath,
+                )?;
+                if let Some(error) = reference.deferred_error {
+                    return Err(error.stable_reason().to_owned());
                 }
+                references.push(NestedDatabaseFile {
+                    path,
+                    relative_to_parent: reference.relative_to_parent,
+                });
             }
         }
         "database.snowflake" => {
@@ -11179,21 +9882,12 @@ fn database_nested_file_references(
     Ok(references)
 }
 
-fn database_include_operand(
-    pack_id: &str,
-    operand: CommandFileOperand<'_>,
+fn evaluator_nested_reference_path(
+    path: &str,
+    dynamic_error: NestedReferenceScanError,
 ) -> Result<PathBuf, String> {
-    let CommandFileOperand::Path(path) = operand else {
-        return Err("an executable database include has no file operand".to_string());
-    };
-    let path = path.trim().trim_matches(['\'', '"']);
-    let dynamic = path.is_empty()
-        || contains_dynamic_shell_output(path)
-        || (pack_id == "database.postgresql" && path.contains(':'));
-    if dynamic {
-        return Err(format!(
-            "an executable {pack_id} include uses a dynamic file path"
-        ));
+    if path.is_empty() || contains_dynamic_shell_output(path) {
+        return Err(dynamic_error.stable_reason().to_owned());
     }
     Ok(PathBuf::from(path))
 }
@@ -11314,91 +10008,6 @@ fn database_shell_commands(pack_id: &str, payload: &str) -> Result<Vec<String>, 
         }
     }
     Ok(commands)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DatabaseMetaDialect {
-    PostgreSql,
-    MySql,
-}
-
-fn database_backslash_meta_fragments(payload: &str, dialect: DatabaseMetaDialect) -> Vec<&str> {
-    let bytes = payload.as_bytes();
-    let mut fragments = Vec::new();
-    let mut index = 0usize;
-    let mut quote = None;
-    let mut quote_backslash_escapes = false;
-    let mut block_comment = false;
-    while index < bytes.len() {
-        if block_comment {
-            if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                block_comment = false;
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if let Some(active_quote) = quote {
-            if quote_backslash_escapes && bytes[index] == b'\\' {
-                let Some(next) = payload[index + 1..].chars().next() else {
-                    index = bytes.len();
-                    continue;
-                };
-                index += 1 + next.len_utf8();
-                continue;
-            }
-            if bytes[index] == active_quote {
-                if bytes.get(index + 1) == Some(&active_quote) {
-                    index += 2;
-                } else {
-                    quote = None;
-                    index += 1;
-                }
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index] == b'-' && bytes.get(index + 1) == Some(&b'-') {
-            index = sql_line_comment_end(payload, index + 2);
-            continue;
-        }
-        if dialect == DatabaseMetaDialect::MySql && bytes[index] == b'#' {
-            index = sql_line_comment_end(payload, index + 1);
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            block_comment = true;
-            index += 2;
-            continue;
-        }
-        if matches!(bytes[index], b'\'' | b'"')
-            || (dialect == DatabaseMetaDialect::MySql && bytes[index] == b'`')
-        {
-            quote = Some(bytes[index]);
-            let postgres_escape_string = dialect == DatabaseMetaDialect::PostgreSql
-                && bytes[index] == b'\''
-                && index > 0
-                && matches!(bytes[index - 1], b'e' | b'E')
-                && (index == 1
-                    || !bytes[index - 2].is_ascii_alphanumeric() && bytes[index - 2] != b'_');
-            quote_backslash_escapes =
-                dialect == DatabaseMetaDialect::MySql || postgres_escape_string;
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'\\' {
-            let end = payload[index..]
-                .find('\n')
-                .map_or(bytes.len(), |offset| index + offset);
-            fragments.push(payload[index..end].trim_start());
-            index += 1;
-            continue;
-        }
-        index += 1;
-    }
-    fragments
 }
 
 fn psql_shell_meta_command(line: &str) -> Result<Option<String>, String> {
@@ -15643,115 +14252,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_cli_option_arities_cannot_hide_stdin_or_code_arguments() {
-        for option in [
-            "-cmd",
-            "--escape",
-            "-heap",
-            "--init",
-            "-maxsize",
-            "--mmap",
-            "-newline",
-            "--nonce",
-            "-nullvalue",
-            "--separator",
-            "-vfs",
-        ] {
-            let stdin_args = [option, "VALUE", "app.db"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(
-                analyze_sqlite_cli_args(&stdin_args).reads_stdin_as_code,
-                "one-value option must not turn its value into SQL: {option}"
-            );
-
-            let direct_args = [option, "VALUE", "app.db", "DROP TABLE users;"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_sqlite_cli_args(&direct_args);
-            assert!(!analysis.reads_stdin_as_code, "direct SQL suppresses stdin");
-            assert!(
-                analysis.code_values.contains(&"DROP TABLE users;"),
-                "direct SQL must remain a code slot after {option}"
-            );
-        }
-
-        for option in ["-lookaside", "--pagecache"] {
-            let args = [option, "1024", "32", "app.db", "DROP TABLE users;"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_sqlite_cli_args(&args);
-            assert!(!analysis.reads_stdin_as_code);
-            assert!(analysis.code_values.contains(&"DROP TABLE users;"));
-        }
-
-        let unknown = ["--future-option", "VALUE", "app.db", "__DCG_SUB_0__"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let analysis = analyze_sqlite_cli_args(&unknown);
-        assert!(analysis.reads_stdin_as_code);
-        assert!(analysis.code_values.contains(&"__DCG_SUB_0__"));
-
-        for args in [["-A", "archive.db"], ["--version", "app.db"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_sqlite_cli_args(&args).reads_stdin_as_code);
-        }
-    }
-
-    #[test]
-    fn redis_cli_option_arities_cannot_hide_commands_or_pipe_mode() {
-        for (option, value) in [
-            ("-t", "1"),
-            ("--tls-ciphers", "DEFAULT"),
-            ("--tls-ciphersuites", "DEFAULT"),
-            ("--show-pushes", "no"),
-            ("--keystats-samples", "5"),
-            ("--cursor", "0"),
-            ("--top", "10"),
-            ("--count", "100"),
-        ] {
-            let direct = [option, value, "FLUSHALL"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let analysis = analyze_redis_cli_args(&direct);
-            assert!(!analysis.reads_stdin_as_code);
-            assert_eq!(analysis.code_values, ["FLUSHALL"]);
-
-            let piped = [option, value, "--pipe"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(analyze_redis_cli_args(&piped).reads_stdin_as_code);
-        }
-
-        for (option, value) in [
-            ("--lru-test", "10"),
-            ("--rdb", "dump.rdb"),
-            ("--functions-rdb", "functions.rdb"),
-            ("--intrinsic-latency", "1"),
-        ] {
-            let args = [option, value, "--pipe"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(analyze_redis_cli_args(&args).reads_stdin_as_code);
-        }
-
-        let unknown = ["--future-option", "VALUE", "__DCG_SUB_0__"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let analysis = analyze_redis_cli_args(&unknown);
-        assert!(analysis.reads_stdin_as_code);
-        assert!(analysis.code_values.contains(&"__DCG_SUB_0__"));
-    }
-
-    #[test]
     fn database_cli_option_and_stdin_reentry_bypasses_are_blocked() {
         for command in [
             "printf 'DROP TABLE users;' | sqlite3 -nullvalue NULL app.db",
@@ -16383,17 +14883,10 @@ mod tests {
 
     #[test]
     fn database_client_option_boundaries_preserve_real_stdin_semantics() {
-        for args in [vec!["-d", "-c", "app"], vec!["--", "-c", "ignored"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(
-                analyze_psql_args(&args).reads_stdin_as_code,
-                "psql option values and -- operands must not masquerade as -c"
-            );
-        }
         for args in [vec!["-D", "-e", "app"], vec!["--", "-e", "ignored"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
-                analyze_mysql_cli_args(&args).reads_stdin_as_code,
+                MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code,
                 "mysql option values and -- operands must not masquerade as -e"
             );
         }
@@ -16402,19 +14895,79 @@ mod tests {
             .map(str::to_string)
             .collect::<Vec<_>>();
         assert!(
-            analyze_mongo_cli_args(&args).reads_stdin_as_code,
+            MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code,
             "mongosh option values must not masquerade as --eval"
         );
 
-        for args in [vec!["--version"], vec!["--help"], vec!["--list"]] {
-            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_psql_args(&args).reads_stdin_as_code);
-        }
         for args in [vec!["--version"], vec!["--help"]] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(!analyze_mysql_cli_args(&args).reads_stdin_as_code);
-            assert!(!analyze_mongo_cli_args(&args).reads_stdin_as_code);
+            assert!(!MysqlCliAnalyzer.analyze_args(&args).reads_stdin_as_code);
+            assert!(!MongoCliAnalyzer.analyze_args(&args).reads_stdin_as_code);
         }
+    }
+
+    #[test]
+    fn mysql_and_mariadb_dispatch_through_the_same_cli_analyzer() {
+        let code_args = ["-e", "DROP TABLE users"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            code_argument_slots("mysql", &code_args),
+            code_argument_slots("mariadb", &code_args)
+        );
+
+        let include_args = ["-e", "source child.mysql"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file_argument_slots("mysql", &include_args),
+            file_argument_slots("mariadb", &include_args)
+        );
+        let missing_include_args = ["-e", "source"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert!(unverified_embedded_file_source(
+            "mysql",
+            &missing_include_args
+        ));
+        assert_eq!(
+            unverified_embedded_file_source("mysql", &missing_include_args),
+            unverified_embedded_file_source("mariadb", &missing_include_args)
+        );
+        assert_eq!(pipe_consumer_pack("mysql"), pipe_consumer_pack("mariadb"));
+    }
+
+    #[test]
+    fn mongo_and_mongosh_dispatch_through_the_same_cli_analyzer() {
+        let code_args = ["--eval", "db.users.drop()"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            code_argument_slots("mongo", &code_args),
+            code_argument_slots("mongosh", &code_args)
+        );
+
+        let load_args = ["--eval", "load('child.js')"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            file_argument_slots("mongo", &load_args),
+            file_argument_slots("mongosh", &load_args)
+        );
+        let dynamic_load_args = ["--eval", "load(path)"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unverified_embedded_file_source("mongo", &dynamic_load_args),
+            unverified_embedded_file_source("mongosh", &dynamic_load_args)
+        );
+        assert_eq!(pipe_consumer_pack("mongo"), pipe_consumer_pack("mongosh"));
     }
 
     #[test]

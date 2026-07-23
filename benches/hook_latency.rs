@@ -5,7 +5,7 @@
 //!
 //! Run with: `cargo bench --bench hook_latency`
 
-use std::hint::black_box;
+use std::{fs, hint::black_box, path::Path};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use destructive_command_guard::packs::REGISTRY;
@@ -31,6 +31,27 @@ impl EvalContext {
             "kubernetes".to_string(),
         ];
 
+        Self::from_config(config)
+    }
+
+    fn database() -> Self {
+        let mut config = Config::default();
+        config.heredoc.enabled = Some(false);
+        config.packs.enabled = [
+            "database.redis",
+            "database.postgresql",
+            "database.mysql",
+            "database.mongodb",
+            "database.sqlite",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        Self::from_config(config)
+    }
+
+    fn from_config(config: Config) -> Self {
         let enabled_packs = config.enabled_pack_ids();
         let ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
         Self {
@@ -54,6 +75,107 @@ impl EvalContext {
             &self.heredoc_settings,
         )
     }
+
+    fn evaluate_at_path(
+        &self,
+        command: &str,
+        project_path: &Path,
+    ) -> destructive_command_guard::EvaluationResult {
+        destructive_command_guard::evaluate_command_with_pack_order_at_path(
+            command,
+            self.enabled_keywords.as_slice(),
+            self.ordered_packs.as_slice(),
+            self.keyword_index.as_ref(),
+            &self.compiled_overrides,
+            &self.allowlists,
+            &self.heredoc_settings,
+            Some(project_path),
+        )
+    }
+}
+
+fn database_cli_commands(fixture: &Path) -> Vec<(&'static str, String)> {
+    let fixture = fixture.display();
+    vec![
+        (
+            "redis_inline",
+            "redis-cli EVAL \"return redis.call('FLUSHALL')\" 0".to_string(),
+        ),
+        (
+            "valkey_inline",
+            "valkey-cli EVAL \"return redis.call('FLUSHALL')\" 0".to_string(),
+        ),
+        (
+            "keydb_inline",
+            "keydb-cli EVAL \"return redis.call('FLUSHALL')\" 0".to_string(),
+        ),
+        (
+            "redis_file",
+            format!("redis-cli --eval {fixture}/danger.lua"),
+        ),
+        (
+            "redis_stdin",
+            "printf 'FLUSHALL\\n' | redis-cli".to_string(),
+        ),
+        ("psql_inline", "psql -c 'DROP TABLE users;'".to_string()),
+        ("psql_file", format!("psql -f {fixture}/danger.psql")),
+        (
+            "psql_stdin",
+            "printf 'DROP TABLE users;\\n' | psql".to_string(),
+        ),
+        ("mysql_inline", "mysql -e 'DROP TABLE users;'".to_string()),
+        (
+            "mariadb_inline",
+            "mariadb -e 'DROP TABLE users;'".to_string(),
+        ),
+        (
+            "mysql_file",
+            format!("mysql -e 'source {fixture}/danger.mysql'"),
+        ),
+        (
+            "mysql_stdin",
+            "printf 'DROP TABLE users;\\n' | mysql".to_string(),
+        ),
+        (
+            "mongo_inline",
+            "mongosh --eval 'db.users.drop()'".to_string(),
+        ),
+        (
+            "mongo_legacy_inline",
+            "mongo --eval 'db.users.drop()'".to_string(),
+        ),
+        ("mongo_file", format!("mongosh {fixture}/danger.mongodb")),
+        (
+            "mongo_stdin",
+            "printf 'db.users.drop();\\n' | mongosh".to_string(),
+        ),
+        (
+            "sqlite_inline",
+            "sqlite3 app.db 'DROP TABLE users;'".to_string(),
+        ),
+        (
+            "sqlite_file",
+            format!("sqlite3 app.db '.read {fixture}/danger.sqlite'"),
+        ),
+        (
+            "sqlite_stdin",
+            "printf 'DROP TABLE users;\\n' | sqlite3 app.db".to_string(),
+        ),
+    ]
+}
+
+fn prepare_database_cli_fixture() -> tempfile::TempDir {
+    let fixture = tempfile::tempdir().expect("create database CLI benchmark fixture");
+    for (name, payload) in [
+        ("danger.lua", "redis.call('FLUSHALL')\n"),
+        ("danger.psql", "DROP TABLE users;\n"),
+        ("danger.mysql", "DROP TABLE users;\n"),
+        ("danger.mongodb", "db.users.drop()\n"),
+        ("danger.sqlite", "DROP TABLE users;\n"),
+    ] {
+        fs::write(fixture.path().join(name), payload).expect("write database CLI fixture");
+    }
+    fixture
 }
 
 fn bench_evaluate_command(c: &mut Criterion) {
@@ -199,11 +321,39 @@ fn bench_throughput(c: &mut Criterion) {
     });
 }
 
+fn bench_database_cli(c: &mut Criterion) {
+    let ctx = EvalContext::database();
+    let fixture = prepare_database_cli_fixture();
+    let commands = database_cli_commands(fixture.path());
+    let mut group = c.benchmark_group("database_cli");
+    group.measurement_time(std::time::Duration::from_secs(5));
+
+    for (name, command) in &commands {
+        let expected_decision =
+            if matches!(*name, "valkey_inline" | "keydb_inline" | "mariadb_inline") {
+                EvaluationDecision::Allow
+            } else {
+                EvaluationDecision::Deny
+            };
+        let result = ctx.evaluate_at_path(command, fixture.path());
+        assert_eq!(
+            result.decision, expected_decision,
+            "pre-check failed for {name}: {command}"
+        );
+        group.bench_with_input(BenchmarkId::new("latency", name), command, |b, command| {
+            b.iter(|| ctx.evaluate_at_path(black_box(command), fixture.path()));
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_evaluate_command,
     bench_long_command,
     bench_keyword_rejection,
-    bench_throughput
+    bench_throughput,
+    bench_database_cli
 );
 criterion_main!(benches);

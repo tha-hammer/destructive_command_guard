@@ -13,7 +13,7 @@
 //! Behaviors 2-4 must keep green while the scan moves into the pack layer.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use destructive_command_guard::allowlist::{
     AllowEntry, AllowSelector, AllowlistFile, AllowlistLayer, LayeredAllowlist,
@@ -21,9 +21,11 @@ use destructive_command_guard::allowlist::{
 };
 use destructive_command_guard::config::Config;
 use destructive_command_guard::evaluator::{
-    EvaluationDecision, EvaluationResult, evaluate_command_with_pack_order,
+    EvaluationDecision, EvaluationResult, MatchSource, evaluate_command_with_pack_order,
+    evaluate_command_with_pack_order_deadline_at_path_in_dialect,
 };
-use destructive_command_guard::packs::REGISTRY;
+use destructive_command_guard::normalize::ShellDialect;
+use destructive_command_guard::packs::{DecisionMode, REGISTRY, Severity};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -72,6 +74,22 @@ impl Eval {
             &self.overrides,
             &self.allowlists,
             &self.heredoc_settings,
+        )
+    }
+
+    fn eval_at_path(&self, cmd: &str, project_path: &Path) -> EvaluationResult {
+        evaluate_command_with_pack_order_deadline_at_path_in_dialect(
+            cmd,
+            &self.keywords,
+            &self.ordered,
+            self.keyword_index.as_ref(),
+            &self.overrides,
+            &self.allowlists,
+            &self.heredoc_settings,
+            None,
+            Some(project_path),
+            None,
+            ShellDialect::Unknown,
         )
     }
 }
@@ -313,4 +331,626 @@ fn indirect_payload_is_allowlisted_via_the_fold() {
     assert_eq!(over.layer, AllowlistLayer::User);
     assert_eq!(over.matched.pack_id.as_deref(), Some("database.redis"));
     assert_eq!(over.matched.pattern_name.as_deref(), Some("flushall"));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1, Redis Behavior A3: analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redis_eval_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create Redis closure fixture directory");
+    let script = temp.path().join("danger.lua");
+    std::fs::write(&script, "return redis.call('FLUSHALL')\n")
+        .expect("write destructive Redis Lua fixture");
+    let command = format!("redis-cli --eval {}", script.display());
+
+    let result = Eval::new(LayeredAllowlist::default()).eval(&command);
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command has no destructive token; argv file analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("Redis file denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(info.pattern_name.as_deref(), Some("flushall"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.redis",
+        "flushall",
+        AllowlistLayer::Project,
+    ))
+    .eval(&command);
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted Redis file match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("flushall"));
+}
+
+#[test]
+fn redis_reconstructed_stdin_code_denies_but_x_mode_data_stdin_allows() {
+    let eval = Eval::new(LayeredAllowlist::default());
+    let code = eval.eval("printf 'FLUSH%s' ALL | redis-cli");
+    assert_eq!(code.decision, EvaluationDecision::Deny);
+    let info = code
+        .pattern_info
+        .as_ref()
+        .expect("Redis stdin-code denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.redis"));
+    assert_eq!(info.pattern_name.as_deref(), Some("flushall"));
+
+    let data = eval.eval("printf 'FLUSH%s' ALL | redis-cli -x SET note");
+    assert_eq!(
+        data.decision,
+        EvaluationDecision::Allow,
+        "-x consumes stdin as a data value rather than Redis command code"
+    );
+}
+
+#[test]
+fn redis_dynamic_code_operand_remains_fail_closed() {
+    let result =
+        Eval::new(LayeredAllowlist::default()).eval("redis-cli -t 1 \"$(printf FLUSHALL)\"");
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(
+        result
+            .pattern_info
+            .as_ref()
+            .and_then(|info| info.pack_id.as_deref()),
+        Some("database.redis")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR B: psql analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn psql_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create psql closure fixture directory");
+    std::fs::write(temp.path().join("root.psql"), "\\ir child.psql\n")
+        .expect("write psql root fixture");
+    std::fs::write(temp.path().join("child.psql"), "DROP TABLE users;\n")
+        .expect("write destructive psql child fixture");
+
+    let command = "psql -X -f root.psql";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-file analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested psql denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.postgresql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.postgresql",
+        "drop-table",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested psql match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.postgresql"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-table"));
+}
+
+#[test]
+fn psql_inline_include_and_startup_file_remain_evaluator_owned_inputs() {
+    let temp = tempfile::tempdir().expect("create psql input fixture directory");
+    std::fs::write(temp.path().join("child.psql"), "DROP TABLE users;\n")
+        .expect("write destructive psql include fixture");
+    let startup = temp.path().join("startup.psql");
+    std::fs::write(&startup, "DROP TABLE users;\n")
+        .expect("write destructive psql startup fixture");
+
+    let eval = Eval::new(LayeredAllowlist::default());
+    let include = eval.eval_at_path("psql -X -c '\\i child.psql'", temp.path());
+    assert_eq!(include.decision, EvaluationDecision::Deny);
+    assert_eq!(
+        include
+            .pattern_info
+            .as_ref()
+            .and_then(|info| info.pattern_name.as_deref()),
+        Some("drop-table")
+    );
+
+    let startup_command = format!("PSQLRC={} psql -c 'SELECT 1'", startup.display());
+    let startup_result = eval.eval_at_path(&startup_command, temp.path());
+    assert_eq!(startup_result.decision, EvaluationDecision::Deny);
+    assert_eq!(
+        startup_result
+            .pattern_info
+            .as_ref()
+            .and_then(|info| info.pattern_name.as_deref()),
+        Some("drop-table")
+    );
+
+    let skipped_command = format!("PSQLRC={} psql -X -c 'SELECT 1'", startup.display());
+    assert_eq!(
+        eval.eval_at_path(&skipped_command, temp.path()).decision,
+        EvaluationDecision::Allow,
+        "the analyzer reports startup flags, while evaluator-owned PSQLRC resolution honors -X"
+    );
+}
+
+#[test]
+fn psql_destructive_parent_match_precedes_a_missing_include_even_when_it_is_allowlisted() {
+    let temp = tempfile::tempdir().expect("create psql precedence fixture directory");
+    std::fs::write(temp.path().join("parent.psql"), "DROP TABLE users;\n\\i\n")
+        .expect("write destructive parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.postgresql",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path("psql -X -f parent.psql", temp.path());
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    assert!(!result.skipped_due_to_budget);
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive parent must retain its pattern match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.postgresql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        "DROP TABLE permanently deletes the table (even with IF EXISTS). Verify and back up first."
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "DROP TABLE removes the table structure and ALL data:\n\n- All rows are deleted\n- Indexes, constraints, triggers are removed\n- Foreign keys referencing this table may fail\n- CASCADE drops dependent objects too\n\nIF EXISTS only prevents errors - it still drops the table!\n\nBackup table first:\n  pg_dump -t tablename dbname > table_backup.sql\n\nPreview table contents:\n  SELECT COUNT(*) FROM tablename;\n  SELECT * FROM tablename LIMIT 10;"
+        )
+    );
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+    assert_eq!(
+        info.suggestions
+            .iter()
+            .map(|suggestion| (suggestion.command, suggestion.description))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "pg_dump -t {tablename} {dbname} > table_backup.sql",
+                "Backup the table before dropping",
+            ),
+            (
+                "SELECT COUNT(*) FROM {tablename}",
+                "Check row count before dropping",
+            ),
+            ("\\d {tablename}", "Review table structure (in psql)"),
+            (
+                "SELECT * FROM {tablename} LIMIT 10",
+                "Preview table contents",
+            ),
+        ]
+    );
+}
+
+fn assert_psql_unverified_reason(command: &str, expected_detail: &str) {
+    let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified psql input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.postgresql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        format!(
+            "A protected REPL receives indirect input that dcg cannot statically verify: {expected_detail}."
+        )
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn psql_nested_include_failures_keep_their_exact_public_reasons() {
+    assert_psql_unverified_reason(
+        "psql -X -c '\\i'",
+        "an executable database include has no file operand",
+    );
+    assert_psql_unverified_reason(
+        "psql -X -c '\\i :script'",
+        "an executable database.postgresql include uses a dynamic file path",
+    );
+    assert_psql_unverified_reason(
+        "psql -X -c '\\cd migrations
+\\ir child.psql'",
+        "a psql include follows \\cd, so its effective directory cannot be proven statically",
+    );
+}
+
+#[test]
+fn psql_generic_dynamic_path_error_precedes_changed_directory_error() {
+    assert_psql_unverified_reason(
+        "psql -X -c '\\cd migrations
+\\i $(echo child.psql)'",
+        "an executable database.postgresql include uses a dynamic file path",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR C: MySQL/MariaDB analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mysql_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create MySQL closure fixture directory");
+    std::fs::write(temp.path().join("root.mysql"), "source child.mysql\n")
+        .expect("write MySQL root fixture");
+    std::fs::write(temp.path().join("child.mysql"), "DROP TABLE users;\n")
+        .expect("write destructive MySQL child fixture");
+
+    let command = "mysql -e 'source root.mysql'";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-file analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested MySQL denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.mysql",
+        "drop-table",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested MySQL match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-table"));
+}
+
+#[test]
+fn mysql_destructive_parent_match_precedes_a_missing_include() {
+    let temp = tempfile::tempdir().expect("create MySQL precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.mysql"),
+        "DROP TABLE users;\nsource\n",
+    )
+    .expect("write destructive MySQL parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.mysql",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path("mysql -e 'source parent.mysql'", temp.path());
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive MySQL parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+    assert_eq!(info.source, MatchSource::Pack);
+}
+
+fn assert_mysql_unverified_reason(command: &str, expected_detail: &str) {
+    let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified MySQL input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mysql"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        format!(
+            "A protected REPL receives indirect input that dcg cannot statically verify: {expected_detail}."
+        )
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn mysql_nested_include_failures_keep_their_exact_public_reasons() {
+    assert_mysql_unverified_reason(
+        "mysql -e 'source'",
+        "an executable database include has no file operand",
+    );
+    assert_mysql_unverified_reason(
+        "mysql -e 'source $(printf child.mysql)'",
+        "an executable database.mysql include uses a dynamic file path",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR D: MongoDB/mongosh analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mongo_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create MongoDB closure fixture directory");
+    std::fs::write(temp.path().join("root.js"), "load('child.js')\n")
+        .expect("write MongoDB root fixture");
+    std::fs::write(temp.path().join("child.js"), "db.dropDatabase();\n")
+        .expect("write destructive MongoDB child fixture");
+
+    let command = "mongosh root.js";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-load analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested MongoDB denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-database"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.mongodb",
+        "drop-database",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested MongoDB match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-database"));
+}
+
+fn assert_mongo_unverified_reason(command: &str) {
+    let result = Eval::new(LayeredAllowlist::default()).eval(command);
+    assert_mongo_unverified_result(&result);
+}
+
+fn assert_mongo_unverified_result(result: &EvaluationResult) {
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified MongoDB input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        "A protected REPL receives indirect input that dcg cannot statically verify: a MongoDB load() call does not contain one static quoted path."
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn mongo_computed_load_keeps_its_exact_public_fail_closed_reason() {
+    assert_mongo_unverified_reason("mongosh --eval 'load(path)'");
+}
+
+#[test]
+fn mongo_dynamic_load_in_resolved_file_keeps_its_exact_public_fail_closed_reason() {
+    let temp = tempfile::tempdir().expect("create MongoDB dynamic-load fixture directory");
+    std::fs::write(temp.path().join("root.js"), "load(path);\n")
+        .expect("write dynamic MongoDB root fixture");
+
+    for executable in ["mongo", "mongosh"] {
+        let command = format!("{executable} root.js");
+        let result = Eval::new(LayeredAllowlist::default()).eval_at_path(&command, temp.path());
+        assert_mongo_unverified_result(&result);
+    }
+}
+
+#[test]
+fn mongo_destructive_parent_match_precedes_a_dynamic_load() {
+    let temp = tempfile::tempdir().expect("create MongoDB precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.js"),
+        "db.users.drop();\nload(path);\n",
+    )
+    .expect("write destructive MongoDB parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.mongodb",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path("mongosh parent.js", temp.path());
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive MongoDB parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.mongodb"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-collection"));
+    assert_eq!(info.source, MatchSource::Pack);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1, PR E: SQLite analyzer workflow closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sqlite_nested_file_denies_and_the_matching_rule_allowlist_flips_the_verdict() {
+    let temp = tempfile::tempdir().expect("create SQLite closure fixture directory");
+    std::fs::write(temp.path().join("root.sqlite"), ".read child.sqlite\n")
+        .expect("write SQLite root fixture");
+    std::fs::write(temp.path().join("child.sqlite"), "DROP TABLE users;\n")
+        .expect("write destructive SQLite child fixture");
+
+    let command = "sqlite3 -init root.sqlite app.db 'SELECT 1;'";
+    let result = Eval::new(LayeredAllowlist::default()).eval_at_path(command, temp.path());
+    assert_eq!(
+        result.decision,
+        EvaluationDecision::Deny,
+        "the outer command and root fixture have no destructive token; argv and nested-read analysis must close the workflow"
+    );
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("nested SQLite denial must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+
+    let allowlisted = Eval::new(seed_allowlist(
+        "database.sqlite",
+        "drop-table",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(command, temp.path());
+    assert_eq!(allowlisted.decision, EvaluationDecision::Allow);
+    let over = allowlisted
+        .allowlist_override
+        .as_ref()
+        .expect("allowlisted nested SQLite match must report its override");
+    assert_eq!(over.layer, AllowlistLayer::Project);
+    assert_eq!(over.matched.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(over.matched.pattern_name.as_deref(), Some("drop-table"));
+}
+
+fn assert_sqlite_unverified_result(result: &EvaluationResult, detail: &str) {
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert_eq!(result.effective_mode, Some(DecisionMode::Deny));
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("unverified SQLite input must carry pattern_info");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("stdin-unverified"));
+    assert_eq!(info.severity, Some(Severity::High));
+    assert_eq!(info.source, MatchSource::Pack);
+    assert_eq!(
+        info.reason,
+        format!(
+            "A protected REPL receives indirect input that dcg cannot statically verify: {detail}."
+        )
+    );
+    assert_eq!(
+        info.explanation.as_deref(),
+        Some(
+            "Review or materialize the exact input before invoking the REPL. Dynamic, missing, non-regular, non-UTF-8, and oversized sources are denied because silently allowing them would recreate the stdin bypass."
+        )
+    );
+    assert!(info.suggestions.is_empty());
+    assert_eq!(info.matched_span, None);
+    assert_eq!(info.matched_text_preview, None);
+}
+
+#[test]
+fn sqlite_missing_inline_read_keeps_its_exact_public_fail_closed_reason() {
+    let result = Eval::new(LayeredAllowlist::default()).eval("sqlite3 app.db '.read'");
+    assert_sqlite_unverified_result(
+        &result,
+        "an executable database include has no file operand",
+    );
+}
+
+#[test]
+fn sqlite_dynamic_read_in_resolved_file_keeps_its_exact_public_fail_closed_reason() {
+    let temp = tempfile::tempdir().expect("create SQLite dynamic-read fixture directory");
+    std::fs::write(temp.path().join("root.sqlite"), ".read $SQLITE_FILE\n")
+        .expect("write dynamic SQLite root fixture");
+
+    let result = Eval::new(LayeredAllowlist::default())
+        .eval_at_path("sqlite3 -init root.sqlite app.db 'SELECT 1;'", temp.path());
+    assert_sqlite_unverified_result(
+        &result,
+        "an executable database.sqlite include uses a dynamic file path",
+    );
+}
+
+#[test]
+fn sqlite_destructive_parent_match_precedes_a_dynamic_read() {
+    let temp = tempfile::tempdir().expect("create SQLite precedence fixture directory");
+    std::fs::write(
+        temp.path().join("parent.sqlite"),
+        "DROP TABLE users;\n.read $SQLITE_FILE\n",
+    )
+    .expect("write destructive SQLite parent fixture");
+    let result = Eval::new(seed_allowlist(
+        "database.sqlite",
+        "stdin-unverified",
+        AllowlistLayer::Project,
+    ))
+    .eval_at_path(
+        "sqlite3 -init parent.sqlite app.db 'SELECT 1;'",
+        temp.path(),
+    );
+
+    assert_eq!(result.decision, EvaluationDecision::Deny);
+    assert!(result.allowlist_override.is_none());
+    let info = result
+        .pattern_info
+        .as_ref()
+        .expect("destructive SQLite parent must retain its match");
+    assert_eq!(info.pack_id.as_deref(), Some("database.sqlite"));
+    assert_eq!(info.pattern_name.as_deref(), Some("drop-table"));
+    assert_eq!(info.source, MatchSource::Pack);
 }
