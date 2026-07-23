@@ -1051,6 +1051,7 @@ fn test_audit_backtracking_requirements() {
                 "whatif-preview",
                 "remove-item-recurse",
                 "remove-item-recurse-force",
+                "dotnet-directory-delete-recursive",
             ]),
         ),
         ("windows.misc", HashSet::from(["robocopy-mirror"])),
