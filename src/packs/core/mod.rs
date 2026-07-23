@@ -9,3 +9,4 @@
 
 pub mod filesystem;
 pub mod git;
+pub(crate) mod shell_source_analyzer;

@@ -2389,256 +2389,12 @@ fn remaining_below(deadline: Option<&Deadline>, budget: &crate::perf::Budget) ->
 }
 
 const MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES: usize = 256 * 1024;
-const MAX_WINDOWS_ENCODED_UTF16_BYTES: usize = MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES * 2;
-const MAX_WINDOWS_ENCODED_CHARS: usize = 4 * MAX_WINDOWS_ENCODED_UTF16_BYTES.div_ceil(3);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WindowsLauncherEnvelope {
-    command: String,
-    dialect: ShellDialect,
-    launcher: &'static str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WindowsLauncherParse {
-    NotLauncher,
-    Envelope(WindowsLauncherEnvelope),
-    Unverified(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PowerShellHostOption {
-    Command,
-    EncodedCommand,
-    NoValue,
-    Value,
-    Unknown,
-}
 
 fn shell_word_value(raw: &str, dialect: ShellDialect) -> Option<String> {
     let mut decoder = ShellTokenDecoder::new(dialect);
     decoder
         .decode(raw, ShellTokenRole::Syntax)
         .map(std::borrow::Cow::into_owned)
-}
-
-fn powershell_host_option_value(raw: &str, outer_dialect: ShellDialect) -> Option<String> {
-    if outer_dialect != ShellDialect::PowerShell {
-        return shell_word_value(raw, outer_dialect);
-    }
-
-    let raw = raw.trim();
-    let quoted = matches!(raw.as_bytes().first(), Some(b'\'' | b'"'));
-    if !quoted && raw.contains('`') {
-        // A bare PowerShell ParameterToken preserves an embedded backtick
-        // (`-Com`mand` reaches powershell.exe literally and is rejected). A
-        // backtick immediately after the dash changes the token back into an
-        // ordinary expandable word (`-`Command`), and physical line
-        // continuations are removed before native argument binding.
-        let first_byte_escape = raw.starts_with("-`");
-        let only_continuations = {
-            let bytes = raw.as_bytes();
-            let mut index = 0usize;
-            let mut valid = true;
-            while index < bytes.len() {
-                if bytes[index] != b'`' {
-                    index += 1;
-                    continue;
-                }
-                if (index == 1 && bytes.first() == Some(&b'-'))
-                    || bytes.get(index + 1) == Some(&b'\n')
-                {
-                    index += 2;
-                } else if bytes.get(index + 1) == Some(&b'\r')
-                    && bytes.get(index + 2) == Some(&b'\n')
-                {
-                    index += 3;
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            valid
-        };
-        if !first_byte_escape && !only_continuations {
-            return None;
-        }
-    }
-
-    shell_word_value(raw, outer_dialect)
-}
-
-fn powershell_host_option(raw: &str, outer_dialect: ShellDialect) -> PowerShellHostOption {
-    let Some(decoded) = powershell_host_option_value(raw, outer_dialect) else {
-        return PowerShellHostOption::Unknown;
-    };
-    let Some(name) = decoded.strip_prefix('-') else {
-        return PowerShellHostOption::Unknown;
-    };
-    let name = name.to_ascii_lowercase();
-    if !name.is_empty() && "command".starts_with(&name) {
-        return PowerShellHostOption::Command;
-    }
-    if !name.is_empty() && "encodedcommand".starts_with(&name) {
-        return PowerShellHostOption::EncodedCommand;
-    }
-
-    const NO_VALUE: &[&str] = &[
-        "help",
-        "interactive",
-        "login",
-        "mta",
-        "noexit",
-        "nologo",
-        "noninteractive",
-        "noprofile",
-        "noprofileloadtime",
-        "sshservermode",
-        "sta",
-    ];
-    if NO_VALUE.iter().any(|option| *option == name) {
-        return PowerShellHostOption::NoValue;
-    }
-
-    const VALUE: &[&str] = &[
-        "configurationfile",
-        "configurationname",
-        "custompipename",
-        "executionpolicy",
-        "inputformat",
-        "outputformat",
-        "settingsfile",
-        "version",
-        "windowstyle",
-        "workingdirectory",
-    ];
-    if VALUE.iter().any(|option| *option == name) {
-        return PowerShellHostOption::Value;
-    }
-
-    // Native PowerShell host parameters accept case-insensitive unique
-    // prefixes. Count names rather than result categories: for example,
-    // `-NoP` is ambiguous between NoProfile and NoProfileLoadTime in current
-    // pwsh and must not be guessed, even though both options take no value.
-    let mut matches = NO_VALUE
-        .iter()
-        .map(|name| (*name, PowerShellHostOption::NoValue))
-        .chain(
-            VALUE
-                .iter()
-                .map(|name| (*name, PowerShellHostOption::Value)),
-        )
-        .filter(|(option, _)| option.starts_with(name.as_str()));
-    let Some((_, option)) = matches.next() else {
-        return PowerShellHostOption::Unknown;
-    };
-    if matches.next().is_some() {
-        PowerShellHostOption::Unknown
-    } else {
-        option
-    }
-}
-
-fn launcher_executable_name(raw: &str, dialect: ShellDialect) -> Option<String> {
-    let decoded = shell_word_value(raw, dialect)?;
-    let basename = decoded.rsplit(['/', '\\']).next()?;
-    let basename = basename.to_ascii_lowercase();
-    Some(
-        basename
-            .strip_suffix(".exe")
-            .unwrap_or(&basename)
-            .to_string(),
-    )
-}
-
-fn is_windows_launcher_name(name: &str) -> bool {
-    matches!(name, "powershell" | "pwsh" | "cmd")
-}
-
-fn dynamic_template_matches(template: &str, candidate: &str) -> bool {
-    let template = template
-        .replace(crate::packs::core::git::POSIX_DYNAMIC_QUOTED, "\0")
-        .replace(crate::packs::core::git::POSIX_DYNAMIC_UNQUOTED, "\0")
-        .to_ascii_lowercase();
-    if !template.contains('\0') {
-        return template == candidate;
-    }
-
-    let starts_with_wildcard = template.starts_with('\0');
-    let ends_with_wildcard = template.ends_with('\0');
-    let fragments: Vec<&str> = template
-        .split('\0')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut cursor = 0usize;
-    for (index, fragment) in fragments.iter().enumerate() {
-        if index == 0 && !starts_with_wildcard {
-            if !candidate.starts_with(fragment) {
-                return false;
-            }
-            cursor = fragment.len();
-            continue;
-        }
-        let Some(offset) = candidate[cursor..].find(fragment) else {
-            return false;
-        };
-        cursor += offset + fragment.len();
-    }
-    ends_with_wildcard || cursor == candidate.len()
-}
-
-fn posix_dynamic_view_may_launch_windows_shell(command: &str) -> bool {
-    let tokens = tokenize_for_shell_dialect(command, ShellDialect::Posix);
-    let Some(raw) = tokens
-        .iter()
-        .find(|token| token.kind == NormalizeTokenKind::Word)
-        .and_then(|token| token.text(command))
-    else {
-        return false;
-    };
-    let Some(template) = shell_word_value(raw, ShellDialect::Posix) else {
-        return false;
-    };
-    ["powershell", "pwsh", "cmd"]
-        .iter()
-        .any(|candidate| dynamic_template_matches(&template, candidate))
-}
-
-fn unresolved_posix_segment_may_launch_windows_shell(command: &str) -> bool {
-    let tokens = tokenize_for_shell_dialect(command, ShellDialect::Posix);
-    let Some(raw) = tokens
-        .iter()
-        .find(|token| token.kind == NormalizeTokenKind::Word)
-        .and_then(|token| token.text(command))
-    else {
-        return false;
-    };
-    if launcher_executable_name(raw, ShellDialect::Posix)
-        .is_some_and(|name| is_windows_launcher_name(&name))
-    {
-        return true;
-    }
-    let first_substitution = raw.find("$(").into_iter().chain(raw.find('`')).min();
-    let Some(first_substitution) = first_substitution else {
-        return false;
-    };
-    let prefix = shell_word_value(&raw[..first_substitution], ShellDialect::Posix)
-        .unwrap_or_else(|| raw[..first_substitution].to_string())
-        .to_ascii_lowercase();
-    ["powershell", "pwsh", "cmd"]
-        .iter()
-        .any(|candidate| candidate.starts_with(&prefix))
-}
-
-fn decoded_shell_tail(words: &[&str], start: usize, dialect: ShellDialect) -> Option<String> {
-    let mut decoder = ShellTokenDecoder::new(dialect);
-    let mut decoded = Vec::with_capacity(words.len().saturating_sub(start));
-    for raw in words.iter().skip(start) {
-        if let Some(word) = decoder.decode(raw, ShellTokenRole::Syntax) {
-            decoded.push(word.into_owned());
-        }
-    }
-    (!decoded.is_empty()).then(|| decoded.join(" "))
 }
 
 fn trim_powershell_script_block(command: &str) -> &str {
@@ -2648,23 +2404,6 @@ fn trim_powershell_script_block(command: &str) -> &str {
         .and_then(|inner| inner.strip_suffix('}'))
         .map(str::trim)
         .unwrap_or(command)
-}
-
-fn raw_payload_is_outer_powershell_script_block(
-    words: &[&str],
-    start: usize,
-    outer_dialect: ShellDialect,
-) -> bool {
-    if outer_dialect != ShellDialect::PowerShell {
-        return false;
-    }
-    let Some(first) = words.get(start).map(|word| word.trim_start()) else {
-        return false;
-    };
-    let Some(last) = words.last().map(|word| word.trim_end()) else {
-        return false;
-    };
-    first.starts_with('{') && last.ends_with('}')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2752,398 +2491,6 @@ fn is_static_powershell_script_block_expression(command: &str) -> bool {
             .is_some_and(|close| command[close + 1..].trim().is_empty())
 }
 
-fn powershell_payload_is_dynamic(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut index = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'`' if !in_single => {
-                index = (index + 2).min(bytes.len());
-                continue;
-            }
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'$' if !in_single => return true,
-            _ => {}
-        }
-        index += 1;
-    }
-    false
-}
-
-fn cmd_payload_is_dynamic(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'^' {
-            index = (index + 2).min(bytes.len());
-            continue;
-        }
-        if matches!(bytes[index], b'%' | b'!') {
-            let delimiter = bytes[index];
-            if bytes[index + 1..].contains(&delimiter)
-                || delimiter == b'%' && bytes.get(index + 1).is_some_and(u8::is_ascii_alphanumeric)
-            {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
-}
-
-fn validate_launcher_payload(
-    command: String,
-    dialect: ShellDialect,
-    max_payload_bytes: usize,
-) -> Result<String, String> {
-    let command = command.trim().to_string();
-    if command.is_empty() {
-        return Err("embedded launcher command is empty".to_string());
-    }
-    if command.len() > max_payload_bytes {
-        return Err(format!(
-            "embedded launcher command exceeds the {max_payload_bytes}-byte analysis limit"
-        ));
-    }
-    let dynamic = match dialect {
-        ShellDialect::PowerShell => powershell_payload_is_dynamic(&command),
-        ShellDialect::Cmd => cmd_payload_is_dynamic(&command),
-        ShellDialect::Posix | ShellDialect::Unknown => false,
-    };
-    if dynamic {
-        return Err(format!(
-            "embedded {dialect:?} launcher command contains runtime expansion that dcg cannot statically verify"
-        ));
-    }
-    Ok(command)
-}
-
-fn decode_powershell_encoded_payload(
-    encoded: &str,
-    max_payload_bytes: usize,
-) -> Result<String, String> {
-    use base64::Engine;
-
-    if encoded.is_empty() {
-        return Err("PowerShell -EncodedCommand payload is empty".to_string());
-    }
-    if encoded.len() > MAX_WINDOWS_ENCODED_CHARS {
-        return Err(format!(
-            "PowerShell -EncodedCommand token exceeds the {MAX_WINDOWS_ENCODED_CHARS}-character limit"
-        ));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| {
-            "PowerShell -EncodedCommand payload is not valid standard base64".to_string()
-        })?;
-    if bytes.len() > MAX_WINDOWS_ENCODED_UTF16_BYTES {
-        return Err(format!(
-            "PowerShell -EncodedCommand UTF-16 payload exceeds the {MAX_WINDOWS_ENCODED_UTF16_BYTES}-byte limit"
-        ));
-    }
-    if bytes.len() % 2 != 0 {
-        return Err("PowerShell -EncodedCommand payload has odd UTF-16LE length".to_string());
-    }
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let decoded = String::from_utf16(&units)
-        .map_err(|_| "PowerShell -EncodedCommand payload is not valid UTF-16LE".to_string())?;
-    if decoded.contains('\0') {
-        return Err("PowerShell -EncodedCommand payload contains NUL".to_string());
-    }
-    validate_launcher_payload(decoded, ShellDialect::PowerShell, max_payload_bytes)
-}
-
-fn parse_powershell_launcher(
-    words: &[&str],
-    outer_dialect: ShellDialect,
-    max_payload_bytes: usize,
-) -> WindowsLauncherParse {
-    let mut index = 1usize;
-    while let Some(raw) = words.get(index) {
-        match powershell_host_option(raw, outer_dialect) {
-            PowerShellHostOption::Command => {
-                if words
-                    .get(index + 1)
-                    .and_then(|raw| shell_word_value(raw, outer_dialect))
-                    .is_some_and(|payload| payload == "-")
-                {
-                    return WindowsLauncherParse::Unverified(
-                        "PowerShell -Command - executes commands read dynamically from stdin"
-                            .to_string(),
-                    );
-                }
-                let Some(command) = decoded_shell_tail(words, index + 1, outer_dialect) else {
-                    return WindowsLauncherParse::Unverified(
-                        "PowerShell -Command has no statically inspectable payload".to_string(),
-                    );
-                };
-                let command = if raw_payload_is_outer_powershell_script_block(
-                    words,
-                    index + 1,
-                    outer_dialect,
-                ) {
-                    trim_powershell_script_block(&command).to_string()
-                } else {
-                    command
-                };
-                return match validate_launcher_payload(
-                    command,
-                    ShellDialect::PowerShell,
-                    max_payload_bytes,
-                ) {
-                    Ok(command) => WindowsLauncherParse::Envelope(WindowsLauncherEnvelope {
-                        command,
-                        dialect: ShellDialect::PowerShell,
-                        launcher: "PowerShell -Command",
-                    }),
-                    Err(reason) => WindowsLauncherParse::Unverified(reason),
-                };
-            }
-            PowerShellHostOption::EncodedCommand => {
-                let Some(raw_payload) = words.get(index + 1) else {
-                    return WindowsLauncherParse::Unverified(
-                        "PowerShell -EncodedCommand has no payload".to_string(),
-                    );
-                };
-                let Some(encoded) = shell_word_value(raw_payload, outer_dialect) else {
-                    return WindowsLauncherParse::Unverified(
-                        "PowerShell -EncodedCommand payload cannot be decoded from the outer shell"
-                            .to_string(),
-                    );
-                };
-                return match decode_powershell_encoded_payload(&encoded, max_payload_bytes) {
-                    Ok(command) => WindowsLauncherParse::Envelope(WindowsLauncherEnvelope {
-                        command,
-                        dialect: ShellDialect::PowerShell,
-                        launcher: "PowerShell -EncodedCommand",
-                    }),
-                    Err(reason) => WindowsLauncherParse::Unverified(reason),
-                };
-            }
-            PowerShellHostOption::NoValue => index += 1,
-            PowerShellHostOption::Value => {
-                if words.get(index + 1).is_none() {
-                    return WindowsLauncherParse::Unverified(format!(
-                        "PowerShell host option {raw:?} is missing its value"
-                    ));
-                }
-                index += 2;
-            }
-            PowerShellHostOption::Unknown => {
-                if raw.trim_start().starts_with('-') {
-                    return WindowsLauncherParse::Unverified(format!(
-                        "PowerShell host option {raw:?} is unknown or ambiguous"
-                    ));
-                }
-                return WindowsLauncherParse::NotLauncher;
-            }
-        }
-    }
-    WindowsLauncherParse::NotLauncher
-}
-
-fn cmd_host_switch(raw: &str, outer_dialect: ShellDialect) -> Option<String> {
-    shell_word_value(raw, outer_dialect).map(|word| word.to_ascii_lowercase())
-}
-
-fn cmd_switch_is_non_executing(option: &str) -> bool {
-    matches!(option, "/d" | "/q" | "/a" | "/u" | "/s" | "/?")
-        || ["/e:", "/f:", "/v:"]
-            .iter()
-            .any(|prefix| option.starts_with(prefix))
-}
-
-fn parse_cmd_launcher(
-    words: &[&str],
-    outer_dialect: ShellDialect,
-    max_payload_bytes: usize,
-) -> WindowsLauncherParse {
-    let mut index = 1usize;
-    while let Some(raw) = words.get(index) {
-        let Some(option) = cmd_host_switch(raw, outer_dialect) else {
-            return WindowsLauncherParse::NotLauncher;
-        };
-        if matches!(option.as_str(), "/c" | "/k") {
-            let Some(command) = decoded_shell_tail(words, index + 1, outer_dialect) else {
-                return WindowsLauncherParse::Unverified(format!(
-                    "cmd {option} has no statically inspectable payload"
-                ));
-            };
-            return match validate_launcher_payload(command, ShellDialect::Cmd, max_payload_bytes) {
-                Ok(command) => WindowsLauncherParse::Envelope(WindowsLauncherEnvelope {
-                    command,
-                    dialect: ShellDialect::Cmd,
-                    launcher: if option == "/c" { "cmd /c" } else { "cmd /k" },
-                }),
-                Err(reason) => WindowsLauncherParse::Unverified(reason),
-            };
-        }
-        if !cmd_switch_is_non_executing(&option) {
-            if option.starts_with('/') {
-                return WindowsLauncherParse::Unverified(format!(
-                    "cmd host switch {raw:?} is unknown"
-                ));
-            }
-            return WindowsLauncherParse::NotLauncher;
-        }
-        index += 1;
-    }
-    WindowsLauncherParse::NotLauncher
-}
-
-fn parse_windows_launcher_segment(
-    segment: &str,
-    outer_dialect: ShellDialect,
-    max_payload_bytes: usize,
-) -> WindowsLauncherParse {
-    let segment = segment.trim();
-    let segment = segment
-        .strip_prefix('&')
-        .filter(|rest| rest.chars().next().is_some_and(char::is_whitespace))
-        .map(str::trim_start)
-        .unwrap_or(segment);
-
-    if outer_dialect == ShellDialect::Cmd {
-        if let Some(command) = segment.strip_prefix('@') {
-            return match validate_launcher_payload(
-                command.trim_start().to_string(),
-                ShellDialect::Cmd,
-                max_payload_bytes,
-            ) {
-                Ok(command) => WindowsLauncherParse::Envelope(WindowsLauncherEnvelope {
-                    command,
-                    dialect: ShellDialect::Cmd,
-                    launcher: "cmd @ echo-suppressed command",
-                }),
-                Err(reason) => WindowsLauncherParse::Unverified(reason),
-            };
-        }
-    }
-
-    let stripped_posix =
-        (outer_dialect == ShellDialect::Posix).then(|| strip_wrapper_prefixes(segment));
-    let segment = stripped_posix
-        .as_ref()
-        .map_or(segment, |stripped| stripped.normalized.as_ref());
-    let mut static_substitution = None;
-    if outer_dialect == ShellDialect::Posix && (segment.contains("$(") || segment.contains('`')) {
-        match crate::packs::core::git::posix_substitution_view(segment) {
-            Ok(view) if view.has_dynamic => {
-                if posix_dynamic_view_may_launch_windows_shell(&view.command) {
-                    return WindowsLauncherParse::Unverified(
-                        "POSIX command substitution dynamically assembles a shell launcher"
-                            .to_string(),
-                    );
-                }
-            }
-            Ok(view) => static_substitution = Some(view.command),
-            Err(()) => {
-                if unresolved_posix_segment_may_launch_windows_shell(segment) {
-                    return WindowsLauncherParse::Unverified(
-                        "POSIX shell launcher assembly cannot be statically verified".to_string(),
-                    );
-                }
-            }
-        }
-    }
-    let segment = static_substitution.as_deref().unwrap_or(segment);
-    let tokens = tokenize_for_shell_dialect(segment, outer_dialect);
-    if tokens
-        .iter()
-        .any(|token| token.kind == NormalizeTokenKind::Separator)
-    {
-        return WindowsLauncherParse::NotLauncher;
-    }
-    let words: Vec<&str> = tokens
-        .iter()
-        .filter(|token| token.kind == NormalizeTokenKind::Word)
-        .filter_map(|token| token.text(segment))
-        .collect();
-    let Some(executable) = words
-        .first()
-        .and_then(|raw| launcher_executable_name(raw, outer_dialect))
-    else {
-        return WindowsLauncherParse::NotLauncher;
-    };
-    match executable.as_str() {
-        "powershell" | "pwsh" => {
-            parse_powershell_launcher(&words, outer_dialect, max_payload_bytes)
-        }
-        "cmd" => parse_cmd_launcher(&words, outer_dialect, max_payload_bytes),
-        "call" if outer_dialect == ShellDialect::Cmd => {
-            let Some(command) = decoded_shell_tail(&words, 1, outer_dialect) else {
-                return WindowsLauncherParse::Unverified(
-                    "cmd call has no statically inspectable payload".to_string(),
-                );
-            };
-            match validate_launcher_payload(command, ShellDialect::Cmd, max_payload_bytes) {
-                Ok(command) => WindowsLauncherParse::Envelope(WindowsLauncherEnvelope {
-                    command,
-                    dialect: ShellDialect::Cmd,
-                    launcher: "cmd call",
-                }),
-                Err(reason) => WindowsLauncherParse::Unverified(reason),
-            }
-        }
-        _ => WindowsLauncherParse::NotLauncher,
-    }
-}
-
-fn windows_launcher_envelopes(
-    command: &str,
-    outer_dialect: ShellDialect,
-    max_payload_bytes: usize,
-) -> Result<(Vec<WindowsLauncherEnvelope>, bool), String> {
-    let segments = crate::packs::split_command_segments_in_dialect(command, outer_dialect);
-    let candidate_dialects: &[ShellDialect] = if outer_dialect == ShellDialect::Unknown {
-        &[
-            ShellDialect::Posix,
-            ShellDialect::PowerShell,
-            ShellDialect::Cmd,
-        ]
-    } else {
-        std::slice::from_ref(&outer_dialect)
-    };
-    let mut envelopes = Vec::new();
-    let mut all_segments_are_envelopes = !segments.is_empty();
-
-    for segment in segments {
-        let mut segment_envelopes = Vec::new();
-        let mut unverified = None;
-        for &candidate in candidate_dialects {
-            match parse_windows_launcher_segment(segment, candidate, max_payload_bytes) {
-                WindowsLauncherParse::NotLauncher => {}
-                WindowsLauncherParse::Envelope(envelope) => {
-                    if !segment_envelopes.contains(&envelope) {
-                        segment_envelopes.push(envelope);
-                    }
-                }
-                WindowsLauncherParse::Unverified(reason) => unverified = Some(reason),
-            }
-        }
-        // Unknown-mode parsing is a conservative union of viable shell
-        // interpretations. A valid envelope in one dialect cannot make an
-        // unverifiable interpretation in another dialect safe: the caller
-        // has not supplied enough provenance to choose between them.
-        if let Some(reason) = unverified {
-            return Err(reason);
-        }
-        if segment_envelopes.is_empty() {
-            all_segments_are_envelopes = false;
-        } else {
-            envelopes.extend(segment_envelopes);
-        }
-    }
-    Ok((envelopes, all_segments_are_envelopes))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_windows_launcher_envelopes(
     command: &str,
@@ -3206,18 +2553,38 @@ fn evaluate_windows_launcher_envelopes(
         .max_body_bytes
         .min(MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES);
     let (envelopes, all_segments_are_envelopes) =
-        match windows_launcher_envelopes(launcher_source, outer_dialect, max_payload_bytes) {
-            Ok(scan) => scan,
-            Err(reason) => {
+        match crate::packs::windows::launcher_analyzer::analyze_windows_launchers(
+            launcher_source,
+            outer_dialect,
+            max_payload_bytes,
+        ) {
+            crate::packs::windows::launcher_analyzer::LauncherAnalysis::NotApplicable => {
+                (Vec::new(), false)
+            }
+            crate::packs::windows::launcher_analyzer::LauncherAnalysis::Verified {
+                envelopes,
+                all_segments_are_envelopes,
+            } => (envelopes, all_segments_are_envelopes),
+            crate::packs::windows::launcher_analyzer::LauncherAnalysis::ApplicableButUnverified(
+                diagnostic,
+            ) => {
+                debug_assert_eq!(
+                    diagnostic.origin,
+                    crate::packs::windows::launcher_analyzer::AnalyzerOrigin::WindowsLauncher
+                );
+                debug_assert!(diagnostic.source_span.is_some());
                 return Some(EvaluationResult::denied_by_legacy(&format!(
-                    "Embedded shell launcher cannot be statically verified: {reason}"
+                    "Embedded shell launcher cannot be statically verified: {}",
+                    diagnostic.reason
                 )));
             }
         };
 
     for envelope in envelopes {
+        debug_assert!(launcher_source.get(envelope.origin.clone()).is_some());
+        debug_assert_eq!(envelope.nested_source_origin, 0..envelope.source.len());
         let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
-            &envelope.command,
+            envelope.source.as_ref(),
             enabled_keywords,
             ordered_packs,
             keyword_index,
@@ -3280,199 +2647,6 @@ fn evaluate_windows_launcher_envelopes(
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PosixInlineLauncherEnvelope {
-    command: String,
-    launcher: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PosixInlineLauncherParse {
-    NotLauncher,
-    Envelope(PosixInlineLauncherEnvelope),
-    Unverified(String),
-}
-
-fn posix_inline_shell_name(name: &str) -> bool {
-    matches!(name, "bash" | "sh" | "zsh" | "fish" | "ksh" | "dash")
-}
-
-fn non_shell_inline_interpreter_name(name: &str) -> bool {
-    [
-        "python", "python3", "ruby", "irb", "perl", "node", "nodejs", "php", "lua",
-    ]
-    .iter()
-    .any(|prefix| {
-        name == *prefix
-            || name.strip_prefix(prefix).is_some_and(|suffix| {
-                !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-            })
-    })
-}
-
-fn decoded_posix_executable_name(raw: &str) -> Option<String> {
-    let decoded = shell_word_value(raw, ShellDialect::Posix)?;
-    let basename = decoded.rsplit('/').next().unwrap_or(&decoded);
-    (!basename.is_empty()).then(|| basename.to_ascii_lowercase())
-}
-
-fn posix_executable_word_is_plain(raw: &str) -> bool {
-    !raw.bytes().any(|byte| {
-        matches!(
-            byte,
-            b'\'' | b'"' | b'\\' | b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'~'
-        )
-    })
-}
-
-fn contains_dynamic_posix_substitution(raw: &str) -> bool {
-    raw.contains(crate::packs::core::git::POSIX_DYNAMIC_QUOTED)
-        || raw.contains(crate::packs::core::git::POSIX_DYNAMIC_UNQUOTED)
-}
-
-fn posix_inline_flag_position(name: Option<&str>, words: &[&str]) -> Option<usize> {
-    words.iter().enumerate().skip(1).find_map(|(index, raw)| {
-        let flag = shell_word_value(raw, ShellDialect::Posix)?;
-        if !flag.starts_with('-') || flag == "-" {
-            return None;
-        }
-        let lower = flag.to_ascii_lowercase();
-        let is_inline = if let Some(name) = name {
-            if posix_inline_shell_name(name) {
-                lower == "--command"
-                    || lower
-                        .strip_prefix('-')
-                        .is_some_and(|short| !short.starts_with('-') && short.contains('c'))
-            } else if name.starts_with("python") {
-                matches!(lower.as_str(), "-c" | "-e")
-            } else if matches!(name, "ruby" | "irb" | "perl" | "lua")
-                || name.starts_with("ruby")
-                || name.starts_with("perl")
-                || name.starts_with("lua")
-            {
-                matches!(flag.as_str(), "-e" | "-E")
-            } else if name.starts_with("node") {
-                matches!(lower.as_str(), "-e" | "--eval" | "-p" | "--print")
-            } else if name.starts_with("php") {
-                lower == "-r"
-            } else {
-                false
-            }
-        } else {
-            matches!(
-                lower.as_str(),
-                "-c" | "-e" | "-p" | "-r" | "--eval" | "--print" | "--command"
-            ) || lower
-                .strip_prefix('-')
-                .is_some_and(|short| !short.starts_with('-') && short.contains('c'))
-        };
-        is_inline.then_some(index)
-    })
-}
-
-fn parse_obfuscated_posix_inline_launcher_segment(
-    segment: &str,
-    max_payload_bytes: usize,
-) -> PosixInlineLauncherParse {
-    let stripped = strip_wrapper_prefixes(segment);
-    let original_segment = stripped.normalized.as_ref();
-    let original_raw_executable = tokenize_for_shell_dialect(original_segment, ShellDialect::Posix)
-        .into_iter()
-        .find(|token| token.kind == NormalizeTokenKind::Word)
-        .and_then(|token| token.text(original_segment));
-    let substitution_view = crate::packs::core::git::posix_substitution_view(original_segment)
-        .ok()
-        .filter(|view| view.command != original_segment);
-    let segment = substitution_view
-        .as_ref()
-        .map_or(original_segment, |view| view.command.as_str());
-    let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
-    if tokens
-        .iter()
-        .any(|token| token.kind == NormalizeTokenKind::Separator)
-    {
-        return PosixInlineLauncherParse::NotLauncher;
-    }
-    let words: Vec<&str> = tokens
-        .iter()
-        .filter(|token| token.kind == NormalizeTokenKind::Word)
-        .filter_map(|token| token.text(segment))
-        .collect();
-    let Some(raw_executable) = words.first().copied() else {
-        return PosixInlineLauncherParse::NotLauncher;
-    };
-    let executable_was_statically_resolved = original_raw_executable
-        .is_some_and(|original| original != raw_executable)
-        && !contains_dynamic_posix_substitution(raw_executable);
-
-    let decoded_name = decoded_posix_executable_name(raw_executable);
-    let dynamic_executable = contains_dynamic_posix_substitution(raw_executable)
-        || decoded_name.is_none()
-        || decoded_name.as_ref().is_some_and(|name| {
-            name.bytes()
-                .any(|byte| matches!(byte, b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'(' | b')'))
-        });
-    if dynamic_executable {
-        return if posix_inline_flag_position(None, &words).is_some() {
-            PosixInlineLauncherParse::Unverified(
-                "a dynamically assembled executable is followed by an inline-code flag".to_string(),
-            )
-        } else {
-            PosixInlineLauncherParse::NotLauncher
-        };
-    }
-
-    let name = decoded_name.expect("dynamic executable returned above");
-    let recognized = posix_inline_shell_name(&name) || non_shell_inline_interpreter_name(&name);
-    if !recognized
-        || (posix_executable_word_is_plain(raw_executable) && !executable_was_statically_resolved)
-    {
-        return PosixInlineLauncherParse::NotLauncher;
-    }
-    let Some(flag_index) = posix_inline_flag_position(Some(&name), &words) else {
-        return PosixInlineLauncherParse::NotLauncher;
-    };
-    if words
-        .get(flag_index)
-        .is_some_and(|raw_flag| contains_dynamic_posix_substitution(raw_flag))
-    {
-        return PosixInlineLauncherParse::Unverified(format!(
-            "obfuscated inline {name} flag cannot be statically decoded"
-        ));
-    }
-
-    if !posix_inline_shell_name(&name) {
-        return PosixInlineLauncherParse::Unverified(format!(
-            "obfuscated inline {name} source requires language-aware extraction"
-        ));
-    }
-    let Some(raw_payload) = words.get(flag_index + 1) else {
-        return PosixInlineLauncherParse::Unverified(format!(
-            "obfuscated inline {name} launcher has no payload"
-        ));
-    };
-    if contains_dynamic_posix_substitution(raw_payload) {
-        return PosixInlineLauncherParse::Unverified(format!(
-            "obfuscated inline {name} payload contains a dynamic command substitution"
-        ));
-    }
-    let Some(payload) = shell_word_value(raw_payload, ShellDialect::Posix) else {
-        return PosixInlineLauncherParse::Unverified(format!(
-            "obfuscated inline {name} payload cannot be statically decoded"
-        ));
-    };
-    match validate_launcher_payload(payload, ShellDialect::Posix, max_payload_bytes) {
-        Ok(command) => PosixInlineLauncherParse::Envelope(PosixInlineLauncherEnvelope {
-            command,
-            launcher: format!("obfuscated {name} inline launcher"),
-        }),
-        Err(reason) => PosixInlineLauncherParse::Unverified(reason),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_obfuscated_posix_inline_launchers(
     command: &str,
@@ -3497,27 +2671,35 @@ fn evaluate_obfuscated_posix_inline_launchers(
         .limits
         .max_body_bytes
         .min(MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES);
-    for segment in crate::packs::split_command_segments_in_dialect(command, ShellDialect::Posix) {
-        let segment_start = segment.as_ptr() as usize - command.as_ptr() as usize;
-        let envelope =
-            match parse_obfuscated_posix_inline_launcher_segment(segment, max_payload_bytes) {
-                PosixInlineLauncherParse::NotLauncher => continue,
-                PosixInlineLauncherParse::Unverified(reason) => {
-                    return Some(EvaluationResult::denied_by_legacy(&format!(
-                        "Inline interpreter launcher cannot be statically verified: {reason}"
-                    )));
-                }
-                PosixInlineLauncherParse::Envelope(envelope) => envelope,
-            };
-
-        let envelope_automated_stdin = inherited_automated_stdin
-            || crate::packs::core::filesystem::rm_segment_receives_automated_stdin(
-                command,
-                segment_start,
-                outer_dialect,
-            );
+    let facts = match crate::packs::core::shell_source_analyzer::ShellSourceAnalyzer
+        .analyze_inline_launchers(
+            command,
+            outer_dialect,
+            max_payload_bytes,
+            inherited_automated_stdin,
+        ) {
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::NotApplicable => return None,
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::Facts(facts) => facts,
+    };
+    for fact in facts {
+        let source = match fact {
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Unverified(diagnostic) => {
+                debug_assert_eq!(
+                    diagnostic.origin,
+                    crate::packs::core::shell_source_analyzer::AnalyzerOrigin::CoreInlineLauncher
+                );
+                debug_assert!(diagnostic.source_span.is_some());
+                return Some(EvaluationResult::denied_by_legacy(&format!(
+                    "Inline interpreter launcher cannot be statically verified: {}",
+                    diagnostic.reason
+                )));
+            }
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Source(source) => source,
+        };
+        debug_assert!(command.get(source.origin.clone()).is_some());
+        debug_assert_eq!(source.nested_source_origin, 0..source.source.len());
         let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
-            &envelope.command,
+            source.source.as_ref(),
             enabled_keywords,
             ordered_packs,
             keyword_index,
@@ -3527,21 +2709,21 @@ fn evaluate_obfuscated_posix_inline_launchers(
             allow_once_audit,
             project_path,
             deadline,
-            ShellDialect::Posix,
+            source.dialect,
             nested_command_depth + 1,
-            envelope_automated_stdin,
+            source.automated_stdin,
         );
         if result.skipped_due_to_budget {
             return Some(EvaluationResult::denied_by_legacy(&format!(
                 "{} payload exceeded dcg's static-analysis deadline",
-                envelope.launcher
+                source.context
             )));
         }
         if result.is_denied() {
             if let Some(info) = result.pattern_info.as_mut() {
                 info.reason = format!(
                     "{} executes an embedded command: {}",
-                    envelope.launcher, info.reason
+                    source.context, info.reason
                 );
                 info.matched_span = None;
                 info.matched_text_preview = None;
@@ -4125,290 +3307,6 @@ impl<'a> PowerShellStaticStringParser<'a> {
 
 fn parse_static_powershell_source(expression: &str) -> Result<String, ()> {
     PowerShellStaticStringParser::new(expression).parse()
-}
-
-fn posix_eval_word_has_dynamic_source(raw: &str) -> bool {
-    let mut chars = raw.chars().peekable();
-    let mut single = false;
-    let mut double = false;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if !single => {
-                chars.next();
-            }
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '$' if !single && chars.peek() == Some(&'\'') => {
-                chars.next();
-                single = true;
-            }
-            '$' if !single && chars.peek() == Some(&'"') => {
-                chars.next();
-                double = true;
-            }
-            '$' | '`' if !single => return true,
-            '*' | '?' | '[' | '{' | '~' if !single && !double => return true,
-            '<' | '>' if !single && chars.peek() == Some(&'(') => return true,
-            _ => {}
-        }
-    }
-    single || double
-}
-
-fn static_posix_eval_source(argument_text: &str) -> Result<String, ()> {
-    if argument_text.len() > MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES {
-        return Err(());
-    }
-    let tokens = tokenize_for_shell_dialect(argument_text, ShellDialect::Posix);
-    if tokens
-        .iter()
-        .any(|token| token.kind == NormalizeTokenKind::Separator)
-    {
-        return Err(());
-    }
-    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
-    let mut words = Vec::new();
-    for token in tokens
-        .iter()
-        .filter(|token| token.kind == NormalizeTokenKind::Word)
-    {
-        if words.len() >= MAX_STATIC_SHELL_SOURCE_TERMS {
-            return Err(());
-        }
-        let raw = token.text(argument_text).ok_or(())?;
-        if posix_eval_word_has_dynamic_source(raw) {
-            return Err(());
-        }
-        let decoded = decoder
-            .decode(raw, ShellTokenRole::Syntax)
-            .ok_or(())?
-            .into_owned();
-        words.push(decoded);
-    }
-    Ok(words.join(" "))
-}
-
-fn collect_posix_eval_sinks(command: &str, sinks: &mut Vec<ExecutableTextSink>) {
-    for segment in crate::packs::split_command_segments_in_dialect(command, ShellDialect::Posix) {
-        if sinks.len() >= MAX_EXECUTABLE_TEXT_SINKS {
-            sinks.push(ExecutableTextSink::Unverified(
-                "command contains too many executable text sinks for bounded analysis",
-            ));
-            return;
-        }
-        let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
-        let words: Vec<_> = tokens
-            .iter()
-            .filter(|token| token.kind == NormalizeTokenKind::Word)
-            .collect();
-        let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
-        let mut index = 0usize;
-        while let Some(token) = words.get(index) {
-            let Some(raw) = token.text(segment) else {
-                break;
-            };
-            let Some(decoded) = decoder.decode(raw, ShellTokenRole::Syntax) else {
-                index += 1;
-                continue;
-            };
-            if crate::normalize::is_env_assignment(decoded.as_ref()) {
-                index += 1;
-                continue;
-            }
-            if matches!(decoded.as_ref(), "command" | "builtin") {
-                index += 1;
-            }
-            break;
-        }
-        let Some(token) = words.get(index) else {
-            continue;
-        };
-        let Some(raw_command) = token.text(segment) else {
-            continue;
-        };
-        let mut command_decoder = ShellTokenDecoder::new(ShellDialect::Posix);
-        let Some(decoded_command) = command_decoder.decode(raw_command, ShellTokenRole::Syntax)
-        else {
-            continue;
-        };
-        if decoded_command.as_ref() != "eval" {
-            continue;
-        }
-        let arguments = segment
-            .get(token.byte_range.end..)
-            .map(str::trim)
-            .unwrap_or_default();
-        match static_posix_eval_source(arguments) {
-            Ok(source) => sinks.push(ExecutableTextSink::Payload {
-                source,
-                dialect: ShellDialect::Posix,
-                context: "POSIX eval executes an embedded shell command",
-            }),
-            Err(()) => sinks.push(ExecutableTextSink::Unverified(
-                "POSIX eval receives source that dcg cannot statically verify",
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipelineShellInputMode {
-    NotShell,
-    ReadsStdin,
-    DoesNotReadStdin,
-    Unverified,
-}
-
-/// Classify whether a POSIX shell invocation consumes its standard input as
-/// shell source. A bare `sh`/`bash`/etc. does; `-c CODE` and a positional
-/// script path do not. `-s` explicitly restores stdin-source mode even when
-/// positional arguments follow it.
-fn pipeline_shell_input_mode(command: &str) -> PipelineShellInputMode {
-    let Some((executable, args)) = command_tokens(command) else {
-        return PipelineShellInputMode::NotShell;
-    };
-    if !matches!(
-        executable.as_str(),
-        "sh" | "bash" | "zsh" | "fish" | "ksh" | "dash"
-    ) {
-        return PipelineShellInputMode::NotShell;
-    }
-
-    let mut force_stdin = false;
-    let mut index = 0usize;
-    while index < args.len() {
-        let argument = &args[index];
-        if argument == "--" {
-            return if force_stdin || index + 1 == args.len() {
-                PipelineShellInputMode::ReadsStdin
-            } else {
-                PipelineShellInputMode::DoesNotReadStdin
-            };
-        }
-        if argument == "-" {
-            return PipelineShellInputMode::ReadsStdin;
-        }
-        if matches!(argument.as_str(), "--help" | "--version") {
-            return PipelineShellInputMode::DoesNotReadStdin;
-        }
-        if matches!(
-            argument.as_str(),
-            "-o" | "+o" | "-O" | "+O" | "--init-file" | "--rcfile"
-        ) {
-            if args.get(index + 1).is_none() {
-                return PipelineShellInputMode::Unverified;
-            }
-            index += 2;
-            continue;
-        }
-        if argument.starts_with("--init-file=") || argument.starts_with("--rcfile=") {
-            index += 1;
-            continue;
-        }
-        if matches!(argument.as_str(), "--command" | "--command=")
-            || argument.starts_with("--command=")
-        {
-            return PipelineShellInputMode::DoesNotReadStdin;
-        }
-        if let Some(flags) = argument
-            .strip_prefix('-')
-            .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
-        {
-            if flags.contains('c') {
-                return PipelineShellInputMode::DoesNotReadStdin;
-            }
-            force_stdin |= flags.contains('s');
-            index += 1;
-            continue;
-        }
-        return if force_stdin {
-            PipelineShellInputMode::ReadsStdin
-        } else {
-            PipelineShellInputMode::DoesNotReadStdin
-        };
-    }
-
-    PipelineShellInputMode::ReadsStdin
-}
-
-fn push_posix_pipeline_shell_source(producer: &str, sinks: &mut Vec<ExecutableTextSink>) {
-    if sinks.len() >= MAX_EXECUTABLE_TEXT_SINKS {
-        sinks.push(ExecutableTextSink::Unverified(
-            "command contains too many executable text sinks for bounded analysis",
-        ));
-        return;
-    }
-    let sink = match static_producer_source(producer) {
-        IndirectInputSource::StaticProducer(source) => ExecutableTextSink::Payload {
-            source,
-            dialect: ShellDialect::Posix,
-            context: "POSIX shell executes source received from a pipeline",
-        },
-        IndirectInputSource::File(_) | IndirectInputSource::PsqlStartupFile { .. } => {
-            ExecutableTextSink::Unverified(
-                "POSIX shell reads executable pipeline source from a file that dcg cannot verify without a race",
-            )
-        }
-        IndirectInputSource::Template { .. } | IndirectInputSource::Unverified(_) => {
-            ExecutableTextSink::Unverified(
-                "POSIX shell receives executable pipeline source that dcg cannot statically verify",
-            )
-        }
-    };
-    if !sinks.contains(&sink) {
-        sinks.push(sink);
-    }
-}
-
-/// Reconstruct literal producers that feed a bare POSIX shell. Pipeline bytes
-/// are executable source, not inert `echo`/`printf` argv, so they must recurse
-/// through the full evaluator before safe-string masking can hide them.
-fn collect_posix_pipeline_shell_sinks(command: &str, sinks: &mut Vec<ExecutableTextSink>) {
-    if !command.as_bytes().contains(&b'|') {
-        return;
-    }
-    let ast = AstGrep::new(command, SupportLang::Bash);
-    if ast_contains_error(ast.root()) {
-        return;
-    }
-    let mut pending = vec![ast.root()];
-    while let Some(node) = pending.pop() {
-        if node.kind().as_ref() == "pipeline" {
-            let stages: Vec<String> = node
-                .children()
-                .filter(|child| !matches!(child.kind().as_ref(), "comment" | "|" | "|&"))
-                .map(|child| child.text().to_string())
-                .collect();
-            for consumer_index in 1..stages.len() {
-                let consumer = &stages[consumer_index];
-                if input_redirect(consumer).is_some() {
-                    continue;
-                }
-                match pipeline_shell_input_mode(consumer) {
-                    PipelineShellInputMode::ReadsStdin => {
-                        let mut producer_index = consumer_index - 1;
-                        while producer_index > 0
-                            && is_literal_pipeline_passthrough(&stages[producer_index])
-                        {
-                            producer_index -= 1;
-                        }
-                        push_posix_pipeline_shell_source(&stages[producer_index], sinks);
-                    }
-                    PipelineShellInputMode::Unverified => {
-                        sinks.push(ExecutableTextSink::Unverified(
-                            "POSIX shell pipeline mode cannot be statically verified",
-                        ));
-                    }
-                    PipelineShellInputMode::NotShell | PipelineShellInputMode::DoesNotReadStdin => {
-                    }
-                }
-            }
-        }
-        pending.extend(node.children());
-        if sinks.len() > MAX_EXECUTABLE_TEXT_SINKS {
-            return;
-        }
-    }
 }
 
 fn powershell_word_equals(raw: &str, candidate: &str) -> bool {
@@ -5118,15 +4016,76 @@ fn restore_powershell_here_string_substitution_text<'a>(
 
 fn collect_executable_text_sinks(command: &str, dialect: ShellDialect) -> Vec<ExecutableTextSink> {
     let mut sinks = Vec::new();
-    if matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown) {
-        collect_posix_eval_sinks(command, &mut sinks);
-        collect_posix_pipeline_shell_sinks(command, &mut sinks);
-    }
     if matches!(dialect, ShellDialect::PowerShell | ShellDialect::Unknown) {
         collect_powershell_iex_sinks(command, &mut sinks);
         collect_powershell_scriptblock_sinks(command, &mut sinks);
     }
     sinks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_executable_text_source(
+    source: &str,
+    dialect: ShellDialect,
+    context: &str,
+    automated_stdin: bool,
+    nested_command_depth: usize,
+    enabled_keywords: &[&str],
+    ordered_packs: &[String],
+    keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
+    compiled_overrides: &crate::config::CompiledOverrides,
+    allowlists: &LayeredAllowlist,
+    heredoc_settings: &crate::config::HeredocSettings,
+    allow_once_audit: Option<&crate::pending_exceptions::AllowOnceAuditConfig<'_>>,
+    project_path: Option<&Path>,
+    deadline: Option<&Deadline>,
+    first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
+) -> Option<EvaluationResult> {
+    if nested_command_depth >= MAX_EMBEDDED_SHELL_DEPTH
+        || source.len() > heredoc_settings.limits.max_body_bytes
+    {
+        return Some(EvaluationResult::denied_by_legacy(
+            "executable text source exceeds dcg's bounded static-analysis limit",
+        ));
+    }
+    let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
+        source,
+        enabled_keywords,
+        ordered_packs,
+        keyword_index,
+        compiled_overrides,
+        allowlists,
+        heredoc_settings,
+        allow_once_audit,
+        project_path,
+        deadline,
+        dialect,
+        nested_command_depth + 1,
+        automated_stdin,
+    );
+    if result.skipped_due_to_budget {
+        return Some(EvaluationResult::denied_by_legacy(
+            "executable text source analysis exceeded dcg's deadline",
+        ));
+    }
+    if result.is_denied() {
+        if let Some(info) = result.pattern_info.as_mut() {
+            info.reason = format!("{context}: {}", info.reason);
+            info.matched_span = None;
+            info.matched_text_preview = None;
+        }
+        return Some(result);
+    }
+    if first_allowlist_hit.is_none() {
+        if let Some(allowlist_override) = result.allowlist_override.take() {
+            let mut matched = allowlist_override.matched;
+            matched.matched_span = None;
+            matched.matched_text_preview = None;
+            *first_allowlist_hit =
+                Some((matched, allowlist_override.layer, allowlist_override.reason));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5146,6 +4105,59 @@ fn evaluate_executable_text_sinks(
     first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
     inherited_automated_stdin: bool,
 ) -> Option<EvaluationResult> {
+    let max_payload_bytes = heredoc_settings
+        .limits
+        .max_body_bytes
+        .min(MAX_WINDOWS_LAUNCHER_PAYLOAD_BYTES);
+    let core_analysis = crate::packs::core::shell_source_analyzer::ShellSourceAnalyzer
+        .collect_executable_sources(
+            command,
+            shell_dialect,
+            max_payload_bytes,
+            inherited_automated_stdin,
+        );
+    let core_facts = match core_analysis {
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::NotApplicable => Vec::new(),
+        crate::packs::core::shell_source_analyzer::CoreShellAnalysis::Facts(facts) => facts,
+    };
+    for fact in core_facts {
+        let source = match fact {
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Unverified(diagnostic) => {
+                debug_assert_eq!(
+                    diagnostic.origin,
+                    crate::packs::core::shell_source_analyzer::AnalyzerOrigin::CoreExecutableSource
+                );
+                debug_assert!(diagnostic.source_span.is_some());
+                return Some(EvaluationResult::denied_by_legacy(
+                    diagnostic.reason.as_ref(),
+                ));
+            }
+            crate::packs::core::shell_source_analyzer::CoreShellFact::Source(source) => source,
+        };
+        debug_assert!(command.get(source.origin.clone()).is_some());
+        debug_assert_eq!(source.nested_source_origin, 0..source.source.len());
+        let terminal = evaluate_executable_text_source(
+            source.source.as_ref(),
+            source.dialect,
+            source.context.as_ref(),
+            source.automated_stdin,
+            nested_command_depth,
+            enabled_keywords,
+            ordered_packs,
+            keyword_index,
+            compiled_overrides,
+            allowlists,
+            heredoc_settings,
+            allow_once_audit,
+            project_path,
+            deadline,
+            first_allowlist_hit,
+        );
+        if terminal.is_some() {
+            return terminal;
+        }
+    }
+
     let sinks = collect_executable_text_sinks(command, shell_dialect);
     for sink in sinks {
         let (source, dialect, context) = match sink {
@@ -5158,15 +4170,12 @@ fn evaluate_executable_text_sinks(
                 context,
             } => (source, dialect, context),
         };
-        if nested_command_depth >= MAX_EMBEDDED_SHELL_DEPTH
-            || source.len() > heredoc_settings.limits.max_body_bytes
-        {
-            return Some(EvaluationResult::denied_by_legacy(
-                "executable text source exceeds dcg's bounded static-analysis limit",
-            ));
-        }
-        let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
+        let terminal = evaluate_executable_text_source(
             &source,
+            dialect,
+            context,
+            inherited_automated_stdin,
+            nested_command_depth,
             enabled_keywords,
             ordered_packs,
             keyword_index,
@@ -5176,31 +4185,10 @@ fn evaluate_executable_text_sinks(
             allow_once_audit,
             project_path,
             deadline,
-            dialect,
-            nested_command_depth + 1,
-            inherited_automated_stdin,
+            first_allowlist_hit,
         );
-        if result.skipped_due_to_budget {
-            return Some(EvaluationResult::denied_by_legacy(
-                "executable text source analysis exceeded dcg's deadline",
-            ));
-        }
-        if result.is_denied() {
-            if let Some(info) = result.pattern_info.as_mut() {
-                info.reason = format!("{context}: {}", info.reason);
-                info.matched_span = None;
-                info.matched_text_preview = None;
-            }
-            return Some(result);
-        }
-        if first_allowlist_hit.is_none() {
-            if let Some(allowlist_override) = result.allowlist_override.take() {
-                let mut matched = allowlist_override.matched;
-                matched.matched_span = None;
-                matched.matched_text_preview = None;
-                *first_allowlist_hit =
-                    Some((matched, allowlist_override.layer, allowlist_override.reason));
-            }
+        if terminal.is_some() {
+            return terminal;
         }
     }
     None
@@ -20296,54 +19284,37 @@ mod tests {
     #[test]
     fn windows_launcher_host_tokens_are_decoded_strictly() {
         use crate::normalize::ShellDialect;
+        use crate::packs::windows::launcher_analyzer::{
+            LauncherAnalysis, analyze_windows_launchers,
+        };
 
-        assert_eq!(
-            launcher_executable_name(r#""C:\Windows\System32\PoWeRsHeLl.ExE""#, ShellDialect::Cmd)
-                .as_deref(),
-            Some("powershell")
-        );
-        assert_eq!(
-            launcher_executable_name("power`shell.ExE", ShellDialect::PowerShell).as_deref(),
-            Some("powershell")
-        );
-        assert_eq!(
-            powershell_host_option("-Co", ShellDialect::PowerShell),
-            PowerShellHostOption::Command
-        );
-        assert_eq!(
-            powershell_host_option("-En", ShellDialect::PowerShell),
-            PowerShellHostOption::EncodedCommand
-        );
-        assert_eq!(
-            powershell_host_option("-NoL", ShellDialect::PowerShell),
-            PowerShellHostOption::NoValue
-        );
-        assert_eq!(
-            powershell_host_option("-Work", ShellDialect::PowerShell),
-            PowerShellHostOption::Value
-        );
-        assert_eq!(
-            powershell_host_option("-NoP", ShellDialect::PowerShell),
-            PowerShellHostOption::Unknown,
-            "NoProfile and NoProfileLoadTime make -NoP ambiguous"
-        );
-        assert_eq!(
-            powershell_host_option("-W", ShellDialect::PowerShell),
-            PowerShellHostOption::Unknown,
-            "WindowStyle and WorkingDirectory make -W ambiguous"
-        );
-        assert_eq!(
-            powershell_host_option("-Com`mand", ShellDialect::PowerShell),
-            PowerShellHostOption::Unknown,
-            "a mid-token bare backtick is passed literally to the native host"
-        );
-        assert!(matches!(
-            parse_windows_launcher_segment("call %DCG_DYNAMIC%", ShellDialect::Cmd, 1024),
-            WindowsLauncherParse::Unverified(_)
-        ));
-        assert!(
-            windows_launcher_envelopes("call %DCG_DYNAMIC%", ShellDialect::Unknown, 1024).is_err()
-        );
+        for (command, dialect) in [
+            (
+                r#""C:\Windows\System32\PoWeRsHeLl.ExE" -Co Remove-Item"#,
+                ShellDialect::Cmd,
+            ),
+            (
+                "power`shell.ExE -`Command Remove-Item",
+                ShellDialect::PowerShell,
+            ),
+        ] {
+            assert!(matches!(
+                analyze_windows_launchers(command, dialect, 1024),
+                LauncherAnalysis::Verified { .. }
+            ));
+        }
+
+        for command in [
+            "powershell -NoP -Command Remove-Item",
+            "powershell -W value -Command Remove-Item",
+            "powershell -Com`mand Remove-Item",
+            "call %DCG_DYNAMIC%",
+        ] {
+            assert!(matches!(
+                analyze_windows_launchers(command, ShellDialect::Unknown, 1024),
+                LauncherAnalysis::ApplicableButUnverified(_)
+            ));
+        }
     }
 
     #[test]
