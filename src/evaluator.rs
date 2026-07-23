@@ -6712,15 +6712,23 @@ fn collect_indirect_input_flows_at_depth(
             view.command != command
                 && substitution_view_introduces_protected_executable(command, &view.command)
         });
-    let dynamic_substitution_packs = substitution_view
+    let mut flows = substitution_view
         .as_ref()
         .filter(|view| view.has_dynamic)
         .map_or_else(Vec::new, |view| {
             dynamic_substitution_database_packs(&view.command)
-        })
-        .into_iter()
-        .filter(|pack_id| recover_snowflake_argv || *pack_id != "database.snowflake")
-        .collect::<Vec<_>>();
+                .into_iter()
+                .filter(|pack_id| {
+                    recover_snowflake_argv || *pack_id != "database.snowflake"
+                })
+                .map(|pack_id| {
+                    unverified_indirect_pack(
+                        pack_id,
+                        "a protected database invocation contains a runtime-dependent command substitution",
+                    )
+                })
+                .collect()
+        });
     let resolved_substitutions = substitution_view;
     let command_after_substitutions = resolved_substitutions
         .as_ref()
@@ -6758,15 +6766,6 @@ fn collect_indirect_input_flows_at_depth(
             "shell syntax could not be parsed for indirect-input analysis".to_string(),
         )];
     }
-    let mut flows = dynamic_substitution_packs
-        .into_iter()
-        .map(|pack_id| {
-            unverified_indirect_pack(
-                pack_id,
-                "a protected database invocation contains a runtime-dependent command substitution",
-            )
-        })
-        .collect();
     collect_indirect_input_flows_from_node(
         ast.root(),
         &mut flows,
