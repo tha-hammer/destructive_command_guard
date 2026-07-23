@@ -234,6 +234,7 @@ fn handle_unparseable_hook_input(
         None,
         None,
         None,
+        None,
         &[],
         None,
     );

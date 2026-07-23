@@ -1880,7 +1880,14 @@ enabled = ["database.snowflake"]
         .as_str()
         .expect("serialized denial reason");
     let header = "Snowflake semantic analysis found 2 guarded statement(s) in source order; 2 still require approval:";
-    assert!(reason.contains("DROP TABLE prod.users"), "{outcome}");
+    let matched_statement = reason
+        .lines()
+        .find(|line| line.starts_with("Matched statement: "))
+        .expect("selected preview must have its own labeled denial segment");
+    assert_eq!(
+        matched_statement, "Matched statement: DROP TABLE prod.users;",
+        "the selected-preview oracle must not match the raw Command line or a summary row\n{outcome}"
+    );
     assert!(reason.contains(header), "{outcome}");
     let drop_position = reason.find("`drop-table`").expect("drop-table summary row");
     let delete_position = reason.find("`delete-all`").expect("delete-all summary row");

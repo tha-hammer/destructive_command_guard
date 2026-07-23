@@ -120,6 +120,7 @@ fn run_deny_path(payload: &str, state: &BenchState, buffers: &mut OutputBuffers)
         info.explanation.as_deref(),
         Some(&state.allow_once),
         info.matched_span.as_ref(),
+        info.matched_text_preview.as_deref(),
         info.severity,
         None,
         info.suggestions,
